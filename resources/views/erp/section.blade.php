@@ -1318,7 +1318,6 @@
                                         @foreach ($machineColumns as $column)
                                             <th>{{ $column }}</th>
                                         @endforeach
-                                        <th class="machine-action">DETALLE</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -1327,15 +1326,10 @@
                                             @foreach (array_keys($machineColumns) as $columnKey)
                                                 <td>{{ data_get($machine, 'summary.' . $columnKey, '') }}</td>
                                             @endforeach
-                                            <td class="machine-action">
-                                                <button class="detail-button" type="button" data-dialog-target="machine-dialog-{{ $index }}">
-                                                    VER MAS
-                                                </button>
-                                            </td>
                                         </tr>
                                     @empty
                                         <tr class="empty-row">
-                                            <td colspan="{{ count($machineColumns) + 1 }}">
+                                            <td colspan="{{ count($machineColumns) }}">
                                                 No hay maquinas disponibles para mostrar en este momento.
                                             </td>
                                         </tr>
@@ -1365,63 +1359,8 @@
                             </div>
                         </article>
 
+                    </div>
                 </section>
-
-                @foreach ($machineItems as $index => $machine)
-                    <dialog class="machine-dialog" id="machine-dialog-{{ $index }}">
-                        <div class="machine-dialog-shell">
-                            <div class="machine-dialog-head">
-                                <div>
-                                    <h3>Maquina {{ data_get($machine, 'summary.machine_id', '') }}</h3>
-                                    <div class="machine-dialog-subtitle">{{ data_get($machine, 'summary.machine_name', '') }}</div>
-                                </div>
-                                <button class="machine-dialog-close" type="button" data-dialog-close="machine-dialog-{{ $index }}">CERRAR</button>
-                            </div>
-
-                            <div class="machine-dialog-layout">
-                                <section class="machine-dialog-panel">
-                                    <h4>INFORMACION GENERAL</h4>
-                                    <table class="machine-dialog-table">
-                                        <tbody>
-                                            @foreach (data_get($machine, 'details', []) as $detail)
-                                                <tr>
-                                                    <th>{{ data_get($detail, 'key', '') }}</th>
-                                                    <td>{{ data_get($detail, 'value', '') }}</td>
-                                                </tr>
-                                            @endforeach
-                                        </tbody>
-                                    </table>
-                                </section>
-
-                                <section class="machine-dialog-panel">
-                                    <h4>UBICACION GPS</h4>
-                                    <div class="machine-map-wrap">
-                                        @if (data_get($machine, 'map.embed_url'))
-                                            <iframe
-                                                class="machine-map-frame"
-                                                src="{{ data_get($machine, 'map.embed_url') }}"
-                                                loading="lazy"
-                                                referrerpolicy="no-referrer-when-downgrade"
-                                                title="Ubicacion GPS de la maquina {{ data_get($machine, 'summary.machine_id', '') }}"
-                                            ></iframe>
-                                        @else
-                                            <div class="machine-map-empty">
-                                                Esta maquina no tiene coordenadas validas para mostrar el mapa.
-                                            </div>
-                                        @endif
-
-
-                                        @if (data_get($machine, 'map.external_url'))
-                                            <div class="machine-map-actions">
-                                                <a class="machine-map-link" href="{{ data_get($machine, 'map.external_url') }}" target="_blank" rel="noreferrer">ABRIR EN MAPA</a>
-                                            </div>
-                                        @endif
-                                    </div>
-                                </section>
-                            </div>
-                        </div>
-                    </dialog>
-                @endforeach
             @elseif ($currentSection === 'productos')
                 @include('erp.partials.products-section')
             @elseif ($currentSection === 'planograma')
@@ -2161,6 +2100,7 @@
     </script>
 </body>
 </html>
+
 
 
 

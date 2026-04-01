@@ -7,18 +7,21 @@ use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class SectionDataService
 {
 
     private const MACHINES_PER_PAGE = 6;
 
-    private const MACHINE_SUMMARY_COLUMNS = [
-        'machine_id' => 'ID MAQUINA',
-        'machine_name' => 'NOMBRE',
+    private const MACHINE_DEFAULT_COLUMNS = [
+        'machine_id' => 'MAQUINA',
+        'company_id' => 'EMPRESA',
+        'machine_code' => 'CODIGO',
+        'machine_location' => 'LOCACION',
         'machine_status' => 'ESTADO',
-        'machine_location_text' => 'UBICACION',
-        'machine_last_connection' => 'ULTIMA CONEXION',
+        'has_pin' => 'TIENE PIN',
+        'created_at' => 'FECHA CREACION',
     ];
     public function getMachinesData(Request $request): array
     {
@@ -42,6 +45,7 @@ class SectionDataService
         } else {
             try {
                 $response = Http::acceptJson()
+                    ->withHeaders(['Content-Type' => 'application/json'])
                     ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
                     ->timeout(config('services.boxipago.timeout'))
                     ->get(config('services.boxipago.machine_url'));
@@ -49,13 +53,22 @@ class SectionDataService
                 if ($response->successful()) {
                     $payload = $response->json();
                     $payload = is_array($payload) ? $payload : [];
-                    $rawMachines = is_array(data_get($payload, 'laMaquinas')) ? data_get($payload, 'laMaquinas') : [];
+                    $rawMachines = $this->extractMachineItems($payload);
 
                     $machines = collect($rawMachines)
                         ->filter(fn (mixed $machine): bool => is_array($machine))
                         ->map(fn (array $machine): array => $this->buildMachineViewModel($machine))
                         ->values();
-                    $totalMachines = (int) data_get($payload, 'tnTotal', $machines->count());
+
+                    if ($machines->isEmpty() && $payload !== []) {
+                        $error = 'La API de maquinas respondio, pero no se detectaron registros compatibles para mostrar.';
+                        Log::warning('ERP maquinas sin filas parseables', [
+                            'payload_keys' => array_keys($payload),
+                            'payload_sample' => $payload,
+                        ]);
+                    }
+
+                    $totalMachines = (int) data_get($payload, 'values.total', data_get($payload, 'tnTotal', $machines->count()));
                 } elseif ($this->responseRequiresReauthentication($response)) {
                     return $this->unauthorizedMachinesData($request);
                 } else {
@@ -74,7 +87,7 @@ class SectionDataService
         $currentPage = min(max($request->integer('page', 1), 1), $lastPage);
 
         return [
-            'columns' => self::MACHINE_SUMMARY_COLUMNS,
+            'columns' => self::MACHINE_DEFAULT_COLUMNS,
             'paginator' => new LengthAwarePaginator(
                 $machines->forPage($currentPage, self::MACHINES_PER_PAGE)->values(),
                 $machines->count(),
@@ -83,8 +96,8 @@ class SectionDataService
                 ['path' => $request->url(), 'query' => $request->except('page')],
             ),
             'meta' => [
-                'company' => data_get($payload, 'tnEmpresa'),
-                'message' => data_get($payload, 'tcMensaje'),
+                'company' => data_get($payload, 'values.maquinas.0.tnEmpresa', data_get($payload, 'tnEmpresa')),
+                'message' => data_get($payload, 'message', data_get($payload, 'tcMensaje')),
                 'total' => $totalMachines,
             ],
             'error' => $error,
@@ -220,9 +233,10 @@ class SectionDataService
     {
         try {
             $response = Http::acceptJson()
-                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
-                ->timeout(config('services.boxipago.timeout'))
-                ->get(config('services.boxipago.machine_url'));
+                    ->withHeaders(['Content-Type' => 'application/json'])
+                    ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                    ->timeout(config('services.boxipago.timeout'))
+                    ->get(config('services.boxipago.machine_url'));
 
             if (! $response->successful()) {
                 if ($this->responseRequiresReauthentication($response)) {
@@ -234,7 +248,7 @@ class SectionDataService
 
             $payload = $response->json();
             $payload = is_array($payload) ? $payload : [];
-            $rawMachines = is_array(data_get($payload, 'laMaquinas')) ? data_get($payload, 'laMaquinas') : [];
+            $rawMachines = $this->extractMachineItems($payload);
 
             $machineOptions = collect($rawMachines)
                 ->filter(fn (mixed $machine): bool => is_array($machine))
@@ -529,6 +543,48 @@ class SectionDataService
             : '';
     }
 
+    private function extractMachineItems(array $payload): array
+    {
+        $candidates = [
+            data_get($payload, 'values.maquinas'),
+            data_get($payload, 'laMaquinas'),
+            data_get($payload, 'maquinas'),
+            data_get($payload, 'data.maquinas'),
+            data_get($payload, 'data.items'),
+            data_get($payload, 'items'),
+            data_get($payload, 'results'),
+            data_get($payload, 'data'),
+            $payload,
+        ];
+        foreach ($candidates as $candidate) {
+            if (! is_array($candidate) || $candidate === []) {
+                continue;
+            }
+            if ($this->isListArray($candidate)) {
+                $items = array_values(array_filter($candidate, fn (mixed $item): bool => is_array($item)));
+                if ($items !== []) {
+                    return $items;
+                }
+                continue;
+            }
+            if ($this->looksLikeMachine($candidate)) {
+                return [$candidate];
+            }
+        }
+        return [];
+    }
+    private function looksLikeMachine(array $candidate): bool
+    {
+        foreach ([
+            'tnMaquina', 'tnEmpresa', 'tcCodigo', 'tcLocacion', 'tnEstado', 'tnTienePin', 'ltFechaCreacion',
+            'Maquina', 'Nombre', 'Estado', 'Ubicacion', 'UbicacionTexto', 'UltimaConexion',
+        ] as $key) {
+            if (array_key_exists($key, $candidate)) {
+                return true;
+            }
+        }
+        return false;
+    }
     private function extractPlanogramItems(array $payload): Collection
     {
         $planogram = data_get($payload, 'toPlanograma');
@@ -751,7 +807,7 @@ class SectionDataService
     private function unauthorizedMachinesData(Request $request): array
     {
         return [
-            'columns' => self::MACHINE_SUMMARY_COLUMNS,
+            'columns' => self::MACHINE_DEFAULT_COLUMNS,
             'paginator' => new LengthAwarePaginator([], 0, self::MACHINES_PER_PAGE, 1, [
                 'path' => $request->url(),
                 'query' => $request->except('page'),
@@ -780,15 +836,46 @@ class SectionDataService
     {
         $location = $this->stringifyBackendValue(data_get($machine, 'Ubicacion'));
         [$latitude, $longitude] = $this->extractMachineCoordinates($location);
+        $summary = [
+            'machine_id' => $this->firstFilledValue([
+                data_get($machine, 'tnMaquina'),
+                data_get($machine, 'Maquina'),
+                data_get($machine, 'id'),
+                data_get($machine, 'ID'),
+            ]),
+            'company_id' => $this->firstFilledValue([
+                data_get($machine, 'tnEmpresa'),
+                data_get($machine, 'empresa'),
+            ]),
+            'machine_code' => $this->firstFilledValue([
+                data_get($machine, 'tcCodigo'),
+                data_get($machine, 'codigo'),
+                data_get($machine, 'Nombre'),
+            ]),
+            'machine_location' => $this->firstFilledValue([
+                data_get($machine, 'tcLocacion'),
+                data_get($machine, 'locacion'),
+                data_get($machine, 'UbicacionTexto'),
+            ]),
+            'machine_status' => $this->mapMachineStatus($this->firstFilledValue([
+                data_get($machine, 'tnEstado'),
+                data_get($machine, 'Estado'),
+                data_get($machine, 'lbEstado'),
+                data_get($machine, 'estado'),
+            ])),
+            'has_pin' => $this->mapMachinePin($this->firstFilledValue([
+                data_get($machine, 'tnTienePin'),
+                data_get($machine, 'tiene_pin'),
+            ])),
+            'created_at' => $this->firstFilledValue([
+                data_get($machine, 'ltFechaCreacion'),
+                data_get($machine, 'fecha_creacion'),
+                data_get($machine, 'created_at'),
+            ]),
+        ];
 
         return [
-            'summary' => [
-                'machine_id' => $this->stringifyBackendValue(data_get($machine, 'Maquina')),
-                'machine_name' => $this->stringifyBackendValue(data_get($machine, 'Nombre')),
-                'machine_status' => $this->mapMachineStatus(data_get($machine, 'Estado')),
-                'machine_location_text' => $this->stringifyBackendValue(data_get($machine, 'UbicacionTexto')),
-                'machine_last_connection' => $this->stringifyBackendValue(data_get($machine, 'UltimaConexion')),
-            ],
+            'summary' => $summary,
             'details' => $this->normalizeMachineDetails($machine),
             'map' => [
                 'location' => $location,
@@ -823,6 +910,7 @@ class SectionDataService
         return match ($key) {
             'Maquina' => 'ID MAQUINA',
             'Nombre' => 'NOMBRE',
+            'TipoMaquina', 'tnTipoMaquina', 'tipo_maquina' => 'TIPO MAQUINA',
             'Estado' => 'ESTADO',
             'UbicacionTexto' => 'UBICACION',
             'Ubicacion' => 'UBICACION GPS',
@@ -838,6 +926,15 @@ class SectionDataService
         return match ((string) $value) {
             '1' => 'Activa',
             '0' => 'Desconectada',
+            default => $this->stringifyBackendValue($value),
+        };
+    }
+
+    private function mapMachinePin(mixed $value): string
+    {
+        return match ((string) $value) {
+            '1' => 'Si',
+            '0' => 'No',
             default => $this->stringifyBackendValue($value),
         };
     }
@@ -949,7 +1046,7 @@ class SectionDataService
     private function disabledMachinesData(Request $request, ?string $message = null): array
     {
         return [
-            'columns' => self::MACHINE_SUMMARY_COLUMNS,
+            'columns' => self::MACHINE_DEFAULT_COLUMNS,
             'paginator' => new LengthAwarePaginator([], 0, self::MACHINES_PER_PAGE, 1, [
                 'path' => $request->url(),
                 'query' => $request->except('page'),
@@ -977,5 +1074,17 @@ class SectionDataService
         return (bool) config('services.boxipago.endpoints.'.$endpoint, false);
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 

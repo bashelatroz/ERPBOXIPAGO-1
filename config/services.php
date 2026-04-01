@@ -55,7 +55,7 @@ return [
         'api_prefix' => $boxipagoApiPrefix,
         'api_base_url' => $boxipagoApiBaseUrl,
         'login_url' => (string) env('BOXIPAGO_LOGIN_URL', $boxipagoEndpoint('login')),
-        'machine_url' => (string) env('BOXIPAGO_MACHINE_URL', $boxipagoEndpoint('maquina')),
+        'machine_url' => (string) env('BOXIPAGO_MACHINE_URL', $boxipagoEndpoint('maquinas')),
         'product_url' => (string) env('BOXIPAGO_PRODUCT_URL', $boxipagoEndpoint('producto')),
         'planogram_url' => (string) env('BOXIPAGO_PLANOGRAM_MACHINE_URL', $boxipagoEndpoint('planograma/maquina')),
         'planogram_index_url' => (string) env('BOXIPAGO_PLANOGRAM_URL', $boxipagoEndpoint('planograma')),
@@ -70,3 +70,4 @@ return [
     ],
 
 ];
+
