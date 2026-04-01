@@ -1,0 +1,981 @@
+<?php
+
+namespace App\Services\Erp;
+
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Request;
+use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Http;
+
+class SectionDataService
+{
+
+    private const MACHINES_PER_PAGE = 6;
+
+    private const MACHINE_SUMMARY_COLUMNS = [
+        'machine_id' => 'ID MAQUINA',
+        'machine_name' => 'NOMBRE',
+        'machine_status' => 'ESTADO',
+        'machine_location_text' => 'UBICACION',
+        'machine_last_connection' => 'ULTIMA CONEXION',
+    ];
+    public function getMachinesData(Request $request): array
+    {
+        if (! $this->isEndpointEnabled('machines')) {
+            return $this->disabledMachinesData($request);
+        }
+
+        if (! filled((string) config('services.boxipago.machine_url'))) {
+            return $this->disabledMachinesData($request, 'No se configuro la URL de maquinas del backend.');
+        }
+        $payload = [];
+        $machines = collect();
+        $error = null;
+        $totalMachines = 0;
+        $sessionData = $request->session()->get('boxipago', []);
+        $token = data_get($sessionData, 'token');
+        $tokenType = data_get($sessionData, 'token_type', 'Bearer');
+
+        if (! filled($token)) {
+            $error = 'No hay un token activo para consultar las maquinas.';
+        } else {
+            try {
+                $response = Http::acceptJson()
+                    ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                    ->timeout(config('services.boxipago.timeout'))
+                    ->get(config('services.boxipago.machine_url'));
+
+                if ($response->successful()) {
+                    $payload = $response->json();
+                    $payload = is_array($payload) ? $payload : [];
+                    $rawMachines = is_array(data_get($payload, 'laMaquinas')) ? data_get($payload, 'laMaquinas') : [];
+
+                    $machines = collect($rawMachines)
+                        ->filter(fn (mixed $machine): bool => is_array($machine))
+                        ->map(fn (array $machine): array => $this->buildMachineViewModel($machine))
+                        ->values();
+                    $totalMachines = (int) data_get($payload, 'tnTotal', $machines->count());
+                } elseif ($this->responseRequiresReauthentication($response)) {
+                    return $this->unauthorizedMachinesData($request);
+                } else {
+                    $error = 'No se pudo obtener el listado de maquinas desde BOXIPAGO.';
+                }
+            } catch (ConnectionException) {
+                $error = 'No se pudo conectar con la API de maquinas de BOXIPAGO.';
+            }
+        }
+
+        if ($totalMachines === 0) {
+            $totalMachines = $machines->count();
+        }
+
+        $lastPage = max((int) ceil(max($machines->count(), 1) / self::MACHINES_PER_PAGE), 1);
+        $currentPage = min(max($request->integer('page', 1), 1), $lastPage);
+
+        return [
+            'columns' => self::MACHINE_SUMMARY_COLUMNS,
+            'paginator' => new LengthAwarePaginator(
+                $machines->forPage($currentPage, self::MACHINES_PER_PAGE)->values(),
+                $machines->count(),
+                self::MACHINES_PER_PAGE,
+                $currentPage,
+                ['path' => $request->url(), 'query' => $request->except('page')],
+            ),
+            'meta' => [
+                'company' => data_get($payload, 'tnEmpresa'),
+                'message' => data_get($payload, 'tcMensaje'),
+                'total' => $totalMachines,
+            ],
+            'error' => $error,
+            'unauthorized' => false,
+        ];
+    }
+
+    public function getPlanogramData(Request $request): array
+    {
+        if (! $this->isEndpointEnabled('planograms')) {
+            return $this->disabledPlanogramData($request);
+        }
+
+        if (! filled((string) config('services.boxipago.planogram_url')) || ! filled((string) config('services.boxipago.planogram_index_url'))) {
+            return $this->disabledPlanogramData($request, 'No se configuraron las URLs de planograma del backend.');
+        }
+        $payload = [];
+        $planograms = collect();
+        $error = null;
+        $sessionData = $request->session()->get('boxipago', []);
+        $token = data_get($sessionData, 'token');
+        $tokenType = data_get($sessionData, 'token_type', 'Bearer');
+
+        if (! filled($token)) {
+            return [
+                'machine_id' => max($request->integer('machine', 1), 1),
+                'selected_planogram_id' => '',
+                'items' => collect(),
+                'machine_options' => collect(),
+                'planogram_options' => collect(),
+                'meta' => ['raw' => [], 'active_count' => 0, 'total' => 0],
+                'error' => 'No hay un token activo para consultar el planograma.',
+                'unauthorized' => false,
+            ];
+        }
+
+        [$machineOptions, $machineError, $machineUnauthorized] = $this->fetchMachineOptions($token, $tokenType);
+
+        if ($machineUnauthorized) {
+            return $this->unauthorizedPlanogramData($request);
+        }
+
+        $selectedMachineId = $this->resolveSelectedMachineId($request, $machineOptions);
+
+        try {
+            $response = Http::acceptJson()
+                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                ->timeout(config('services.boxipago.timeout'))
+                ->get(rtrim((string) config('services.boxipago.planogram_url'), '/').'/'.$selectedMachineId);
+
+            if ($response->successful()) {
+                $payload = $response->json();
+                $payload = is_array($payload) ? $payload : [];
+                $planograms = $this->extractPlanogramItems($payload)
+                    ->map(fn (array $planogram): array => $this->buildPlanogramViewModel($planogram, $selectedMachineId))
+                    ->values();
+            } elseif ($this->responseRequiresReauthentication($response)) {
+                return $this->unauthorizedPlanogramData($request, $selectedMachineId);
+            } else {
+                $error = 'No se pudo obtener el planograma desde BOXIPAGO.';
+            }
+        } catch (ConnectionException) {
+            $error = 'No se pudo conectar con la API de planograma de BOXIPAGO.';
+        }
+
+        [$planogramOptions, $planogramListError, $planogramUnauthorized] = $this->fetchPlanogramOptions($token, $tokenType, $selectedMachineId, $planograms);
+
+        if ($planogramUnauthorized) {
+            return $this->unauthorizedPlanogramData($request, $selectedMachineId);
+        }
+
+        $selectedPlanogramId = $this->resolveSelectedPlanogramId($request, $planogramOptions, $planograms);
+
+        if ($selectedPlanogramId !== '') {
+            $selectedPlanogram = $planogramOptions->first(
+                fn (array $planogram): bool => (string) data_get($planogram, 'identifier') === $selectedPlanogramId,
+            );
+
+            if (! is_array($selectedPlanogram)) {
+                $selectedPlanogram = $planograms->first(
+                    fn (array $planogram): bool => (string) data_get($planogram, 'identifier') === $selectedPlanogramId,
+                );
+            }
+
+            if (is_array($selectedPlanogram)) {
+                [$cellsWithProduct, $cellsError, $cellsUnauthorized] = $this->fetchPlanogramCellsProductData($token, $tokenType, $selectedPlanogramId);
+
+                if ($cellsUnauthorized) {
+                    return $this->unauthorizedPlanogramData($request, $selectedMachineId);
+                }
+
+                if ($cellsError !== null && $error === null) {
+                    $error = $cellsError;
+                }
+
+                $selectedPlanogram = $this->mergeCellsWithProductInPlanogram($selectedPlanogram, $cellsWithProduct);
+                $planograms = collect([$selectedPlanogram]);
+                $planogramOptions = $planogramOptions->map(function (array $option) use ($selectedPlanogramId, $selectedPlanogram): array {
+                    if ((string) data_get($option, 'identifier') === (string) $selectedPlanogramId) {
+                        return $selectedPlanogram;
+                    }
+
+                    return $option;
+                })->values();
+            }
+        }
+
+        if ($error === null && $machineError !== null) {
+            $error = $machineError;
+        }
+
+        if ($error === null && $planogramListError !== null) {
+            $error = $planogramListError;
+        }
+
+        return [
+            'machine_id' => $selectedMachineId,
+            'selected_planogram_id' => $selectedPlanogramId,
+            'items' => $planograms,
+            'machine_options' => $machineOptions,
+            'planogram_options' => $planogramOptions,
+            'meta' => [
+                'raw' => $payload,
+                'active_count' => $planogramOptions->where('is_active', true)->count(),
+                'total' => $planogramOptions->count(),
+            ],
+            'error' => $error,
+            'unauthorized' => false,
+        ];
+    }
+
+    private function fetchMachineOptions(string $token, string $tokenType): array
+    {
+        try {
+            $response = Http::acceptJson()
+                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                ->timeout(config('services.boxipago.timeout'))
+                ->get(config('services.boxipago.machine_url'));
+
+            if (! $response->successful()) {
+                if ($this->responseRequiresReauthentication($response)) {
+                    return [collect(), 'La sesion expiro. Vuelve a iniciar sesion.', true];
+                }
+
+                return [collect(), 'No se pudo obtener el listado de maquinas para filtrar el planograma.', false];
+            }
+
+            $payload = $response->json();
+            $payload = is_array($payload) ? $payload : [];
+            $rawMachines = is_array(data_get($payload, 'laMaquinas')) ? data_get($payload, 'laMaquinas') : [];
+
+            $machineOptions = collect($rawMachines)
+                ->filter(fn (mixed $machine): bool => is_array($machine))
+                ->map(function (array $machine): array {
+                    $machineId = $this->stringifyBackendValue(data_get($machine, 'Maquina'));
+                    $name = $this->firstFilledValue([
+                        data_get($machine, 'Nombre'),
+                        data_get($machine, 'tcNombre'),
+                        data_get($machine, 'nombre'),
+                    ]);
+
+                    return [
+                        'id' => $machineId,
+                        'label' => $name !== '' ? $name : 'Maquina '.$machineId,
+                        'type_id' => $this->firstPositiveInteger([
+                            data_get($machine, 'tnTipoMaquina'),
+                            data_get($machine, 'TipoMaquina'),
+                            data_get($machine, 'tipo_maquina'),
+                        ]),
+                    ];
+                })
+                ->filter(fn (array $machine): bool => $machine['id'] !== '')
+                ->unique('id')
+                ->sortBy('label', SORT_NATURAL | SORT_FLAG_CASE)
+                ->values();
+
+            return [$machineOptions, null, false];
+        } catch (ConnectionException) {
+            return [collect(), 'No se pudo conectar con la API de maquinas para filtrar el planograma.', false];
+        }
+    }
+
+    private function fetchPlanogramOptions(string $token, string $tokenType, int $machineId, Collection $fallbackPlanograms): array
+    {
+        try {
+            $response = Http::acceptJson()
+                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                ->timeout(config('services.boxipago.timeout'))
+                ->get(config('services.boxipago.planogram_index_url'), [
+                    'machine' => $machineId,
+                    'tnMaquina' => $machineId,
+                ]);
+
+            if (! $response->successful()) {
+                if ($this->responseRequiresReauthentication($response)) {
+                    return [collect(), 'La sesion expiro. Vuelve a iniciar sesion.', true];
+                }
+
+                return [$fallbackPlanograms->values(), null, false];
+            }
+
+            $payload = $response->json();
+            $payload = is_array($payload) ? $payload : [];
+            $options = $this->extractPlanogramItems($payload)
+                ->map(fn (array $planogram): array => $this->buildPlanogramViewModel($planogram, $machineId))
+                ->filter(fn (array $planogram): bool => (string) data_get($planogram, 'machine_id') === (string) $machineId)
+                ->unique('identifier')
+                ->values();
+
+            return [$options->isEmpty() ? $fallbackPlanograms->values() : $options, null, false];
+        } catch (ConnectionException) {
+            return [$fallbackPlanograms->values(), null, false];
+        }
+    }
+
+    private function fetchPlanogramCellsProductData(string $token, string $tokenType, string $planogramId): array
+    {
+        $resolvedPlanogramId = $this->firstPositiveInteger([$planogramId]);
+
+        if ($resolvedPlanogramId === null) {
+            return [collect(), 'No se pudo identificar el planograma seleccionado para cargar sus celdas.', false];
+        }
+
+        try {
+            $response = Http::acceptJson()
+                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                ->timeout(config('services.boxipago.timeout'))
+                ->get(rtrim((string) config('services.boxipago.planogram_index_url'), '/').'/'.$resolvedPlanogramId.'/celdas-producto');
+
+            if (! $response->successful()) {
+                if ($this->responseRequiresReauthentication($response)) {
+                    return [collect(), 'La sesion expiro. Vuelve a iniciar sesion.', true];
+                }
+
+                return [collect(), 'No se pudieron cargar las celdas-producto del planograma.', false];
+            }
+
+            $payload = $response->json();
+            $payload = is_array($payload) ? $payload : [];
+
+            return [$this->extractPlanogramCellProductItems($payload), null, false];
+        } catch (ConnectionException) {
+            return [collect(), 'No se pudo conectar con la API de celdas-producto de BOXIPAGO.', false];
+        }
+    }
+
+    private function mergeCellsWithProductInPlanogram(array $planogram, Collection $cellsWithProduct): array
+    {
+        if ($cellsWithProduct->isEmpty()) {
+            return $planogram;
+        }
+
+        $resolvedCells = $cellsWithProduct
+            ->filter(fn (mixed $cell): bool => is_array($cell))
+            ->groupBy(fn (array $cell): string => $this->firstFilledValue([
+                data_get($cell, 'tnPlanogramaCelda'),
+                data_get($cell, 'PlanogramaCelda'),
+                data_get($cell, 'planograma_celda'),
+                data_get($cell, 'idCelda'),
+                $this->normalizePlanogramLabel($this->firstFilledValue([
+                    data_get($cell, 'tcEtiquetaLogica'),
+                    data_get($cell, 'tcEtiquetaLogica'),
+                    data_get($cell, 'tcCodigoComercial'),
+                    data_get($cell, 'CodigoComercial'),
+                ])),
+                (string) $this->firstPositiveInteger([
+                    data_get($cell, 'tnFilaLogica'),
+                    data_get($cell, 'FilaLogica'),
+                    data_get($cell, 'tnFila'),
+                    data_get($cell, 'Fila'),
+                ]).'-'.(string) $this->firstPositiveInteger([
+                    data_get($cell, 'tnColumnaLogica'),
+                    data_get($cell, 'ColumnaLogica'),
+                    data_get($cell, 'tnColumna'),
+                    data_get($cell, 'Columna'),
+                ]),
+            ]))
+            ->map(function (Collection $group): array {
+                $selected = $group
+                    ->sortByDesc(fn (array $cell): int => (int) data_get($cell, 'toInventario.tnCantidad', 0))
+                    ->sortByDesc(fn (array $cell): int => data_get($cell, 'toInventario') !== null ? 1 : 0)
+                    ->first();
+
+                return is_array($selected) ? $selected : [];
+            })
+            ->filter(fn (array $cell): bool => $cell !== [])
+            ->values();
+
+        $cellsByLabel = $resolvedCells->keyBy(fn (array $cell): string => $this->normalizePlanogramLabel($this->firstFilledValue([
+            data_get($cell, 'tcEtiquetaLogica'),
+            data_get($cell, 'tcCodigoComercial'),
+            data_get($cell, 'CodigoComercial'),
+        ])));
+
+        $cellsById = $resolvedCells->keyBy(fn (array $cell): string => $this->firstFilledValue([
+            data_get($cell, 'tnPlanogramaCelda'),
+            data_get($cell, 'PlanogramaCelda'),
+            data_get($cell, 'planograma_celda'),
+            data_get($cell, 'idCelda'),
+        ]));
+
+        $cellsByPosition = $resolvedCells->keyBy(fn (array $cell): string => (string) $this->firstPositiveInteger([
+            data_get($cell, 'tnFilaLogica'),
+            data_get($cell, 'FilaLogica'),
+            data_get($cell, 'tnFila'),
+            data_get($cell, 'Fila'),
+        ]).'-'.(string) $this->firstPositiveInteger([
+            data_get($cell, 'tnColumnaLogica'),
+            data_get($cell, 'ColumnaLogica'),
+            data_get($cell, 'tnColumna'),
+            data_get($cell, 'Columna'),
+        ]));
+
+        $updatedSlots = collect(is_array(data_get($planogram, 'layout.slots')) ? data_get($planogram, 'layout.slots') : [])
+            ->map(function (array $slot) use ($cellsByLabel, $cellsById, $cellsByPosition): array {
+                $slotLabel = (string) data_get($slot, 'label');
+                $slotCellId = $this->firstFilledValue([data_get($slot, 'cell_id')]);
+                $positionKey = (string) data_get($slot, 'row', '').'-'.(string) data_get($slot, 'column', '');
+                $cell = $slotCellId !== '' ? $cellsById->get($slotCellId) : null;
+
+                if (! is_array($cell)) {
+                    $cell = $cellsByLabel->get($this->normalizePlanogramLabel($slotLabel));
+                }
+
+                if (! is_array($cell)) {
+                    $cell = $cellsByPosition->get($positionKey);
+                }
+
+                if (! is_array($cell)) {
+                    return $slot;
+                }
+
+                return [
+                    ...$slot,
+                    'cell_id' => $this->firstFilledValue([
+                        data_get($cell, 'tnPlanogramaCelda'),
+                        data_get($slot, 'cell_id'),
+                    ]),
+                    'enabled' => $this->isTruthyPlanogramValue(
+                        data_get($cell, 'lbCeldaEstado') ?? data_get($cell, 'lbEstado') ?? data_get($slot, 'enabled')
+                    ),
+                    'capacity_grams' => (int) ($this->firstPositiveInteger([
+                        data_get($cell, 'tnCapacidadMaxGramos'),
+                        data_get($cell, 'tnCapacidad'),
+                        data_get($slot, 'capacity_grams'),
+                    ]) ?? 0),
+                    'product_id' => $this->firstFilledValue([
+                        data_get($cell, 'toInventario.tnProducto'),
+                        data_get($cell, 'tnProducto'),
+                        data_get($cell, 'Producto'),
+                        data_get($cell, 'producto'),
+                    ]),
+                    'product_name' => $this->firstFilledValue([
+                        data_get($cell, 'toInventario.tcProductoNombre'),
+                        data_get($cell, 'tcNombreProducto'),
+                        data_get($cell, 'NombreProducto'),
+                        data_get($cell, 'tcProductoNombre'),
+                        data_get($cell, 'ProductoNombre'),
+                        data_get($cell, 'tcNombre'),
+                        data_get($cell, 'producto.tcNombre'),
+                        data_get($cell, 'producto.Nombre'),
+                    ]),
+                    'product_price' => $this->firstFilledValue([
+                        data_get($cell, 'toInventario.tnProductoPrecio'),
+                        data_get($cell, 'tnPrecioProducto'),
+                        data_get($cell, 'PrecioProducto'),
+                        data_get($cell, 'tcProductoPrecio'),
+                        data_get($cell, 'ProductoPrecio'),
+                        data_get($cell, 'tnPrecio'),
+                        data_get($cell, 'producto.Precio'),
+                        data_get($cell, 'producto.tnPrecio'),
+                    ]),
+                    'stock_quantity' => max((int) data_get($cell, 'toInventario.tnCantidad', 0), 0),
+                    'product_image' => $this->firstFilledValue([
+                        data_get($cell, 'tcImagenProducto'),
+                        data_get($cell, 'ImagenProducto'),
+                        data_get($cell, 'tcProductoImagen'),
+                        data_get($cell, 'ProductoImagen'),
+                        data_get($cell, 'tcImagen'),
+                        data_get($cell, 'producto.Imagen'),
+                        data_get($cell, 'producto.tcImagen'),
+                    ]),
+                    'physical_code' => $this->firstFilledValue([
+                        data_get($cell, 'tcCodigoFisico'),
+                        data_get($slot, 'physical_code'),
+                    ]),
+                    'commercial_code' => $this->firstFilledValue([
+                        data_get($cell, 'tcEtiquetaLogica'),
+                        data_get($cell, 'tcCodigoComercial'),
+                        data_get($slot, 'commercial_code'),
+                        $slotLabel,
+                    ]),
+                ];
+            })
+            ->values()
+            ->all();
+
+        data_set($planogram, 'layout.slots', $updatedSlots);
+
+        return $planogram;
+    }
+
+    private function resolveSelectedMachineId(Request $request, Collection $machineOptions): int
+    {
+        $requestedMachineId = $request->integer('machine', 0);
+
+        if ($requestedMachineId > 0 && $machineOptions->contains(fn (array $machine): bool => (int) $machine['id'] === $requestedMachineId)) {
+            return $requestedMachineId;
+        }
+
+        if ($machineOptions->isNotEmpty()) {
+            return (int) $machineOptions->first()['id'];
+        }
+
+        return max($request->integer('machine', 1), 1);
+    }
+
+    private function resolveSelectedPlanogramId(Request $request, Collection $planogramOptions, Collection $fallbackPlanograms): string
+    {
+        $requestedPlanogramId = $this->stringifyBackendValue($request->query('planogram'));
+
+        if ($requestedPlanogramId !== '' && $planogramOptions->contains(fn (array $planogram): bool => (string) data_get($planogram, 'identifier') === $requestedPlanogramId)) {
+            return $requestedPlanogramId;
+        }
+
+        $activePlanogram = $planogramOptions->first(fn (array $planogram): bool => data_get($planogram, 'is_active') === true);
+
+        if (is_array($activePlanogram) && $this->stringifyBackendValue(data_get($activePlanogram, 'identifier')) !== '') {
+            return (string) data_get($activePlanogram, 'identifier');
+        }
+
+        $activeFallback = $fallbackPlanograms->first(fn (array $planogram): bool => data_get($planogram, 'is_active') === true);
+
+        if (is_array($activeFallback) && $this->stringifyBackendValue(data_get($activeFallback, 'identifier')) !== '') {
+            return (string) data_get($activeFallback, 'identifier');
+        }
+
+        $firstPlanogram = $planogramOptions->first() ?: $fallbackPlanograms->first();
+
+        return is_array($firstPlanogram)
+            ? $this->stringifyBackendValue(data_get($firstPlanogram, 'identifier'))
+            : '';
+    }
+
+    private function extractPlanogramItems(array $payload): Collection
+    {
+        $planogram = data_get($payload, 'toPlanograma');
+
+        if (is_array($planogram) && $planogram !== []) {
+            $planogram['laCeldas'] = is_array(data_get($payload, 'laCeldas')) ? data_get($payload, 'laCeldas') : [];
+            $planogram['tnTotalCeldas'] = data_get($payload, 'tnTotalCeldas');
+            $planogram['tnMaquina'] = data_get($payload, 'tnMaquina');
+            $planogram['tcMensaje'] = data_get($payload, 'tcMensaje');
+
+            return collect([$planogram]);
+        }
+
+        $candidates = [
+            data_get($payload, 'laPlanogramas'),
+            data_get($payload, 'planogramas'),
+            data_get($payload, 'planograma'),
+            data_get($payload, 'data.planogramas'),
+            data_get($payload, 'data.planograma'),
+            data_get($payload, 'data'),
+            data_get($payload, 'items'),
+            data_get($payload, 'results'),
+            $payload,
+        ];
+
+        foreach ($candidates as $candidate) {
+            if (is_array($candidate) && $this->isListArray($candidate)) {
+                return collect($candidate)->filter(fn (mixed $item): bool => is_array($item));
+            }
+
+            if (is_array($candidate) && $candidate !== [] && ! $this->isListArray($candidate)) {
+                return collect([$candidate]);
+            }
+        }
+
+        return collect();
+    }
+
+    private function buildPlanogramViewModel(array $planogram, int $machineId): array
+    {
+        $name = $this->firstFilledValue([
+            data_get($planogram, 'tcNombre'),
+            data_get($planogram, 'Nombre'),
+            data_get($planogram, 'nombre'),
+            data_get($planogram, 'Descripcion'),
+            data_get($planogram, 'descripcion'),
+            data_get($planogram, 'Planograma'),
+            data_get($planogram, 'planograma'),
+        ]);
+
+        $version = $this->firstFilledValue([
+            data_get($planogram, 'tcNombreVersion'),
+            data_get($planogram, 'tcVersion'),
+            data_get($planogram, 'Version'),
+            data_get($planogram, 'version'),
+        ]);
+
+        $identifier = $this->firstFilledValue([
+            data_get($planogram, 'tnPlanograma'),
+            data_get($planogram, 'Id'),
+            data_get($planogram, 'ID'),
+            data_get($planogram, 'id'),
+            data_get($planogram, 'Planograma'),
+            data_get($planogram, 'planograma'),
+            data_get($planogram, 'tcPlanograma'),
+        ]);
+
+        $machine = $this->firstFilledValue([
+            data_get($planogram, 'tnMaquina'),
+            data_get($planogram, 'Maquina'),
+            data_get($planogram, 'maquina'),
+            data_get($planogram, 'machine_id'),
+            data_get($planogram, 'MachineId'),
+        ]);
+
+        return [
+            'title' => $version !== '' ? $version : ($name !== '' ? $name : ('Planograma '.($identifier !== '' ? $identifier : (string) $machineId))),
+            'version' => $version,
+            'identifier' => $identifier,
+            'machine_id' => $machine !== '' ? $machine : (string) $machineId,
+            'is_active' => $this->isTruthyPlanogramValue(
+                data_get($planogram, 'lbEstado')
+                    ?? data_get($planogram, 'Activo')
+                    ?? data_get($planogram, 'activo')
+                    ?? data_get($planogram, 'Estado')
+                    ?? data_get($planogram, 'estado')
+                    ?? data_get($planogram, 'is_active')
+                    ?? data_get($planogram, 'active')
+            ),
+            'layout' => $this->buildPlanogramLayout($planogram, $name !== '' ? $name : $version, $identifier),
+            'raw' => $planogram,
+        ];
+    }
+
+    private function buildPlanogramLayout(array $planogram, string $name, string $identifier): array
+    {
+        [$columns, $rows] = $this->resolvePlanogramDimensions($planogram, $name, $identifier);
+        $rowsIndex = range(1, $rows);
+        $columnsIndex = range(1, $columns);
+        $cells = collect(is_array(data_get($planogram, 'laCeldas')) ? data_get($planogram, 'laCeldas') : [])
+            ->filter(fn (mixed $cell): bool => is_array($cell))
+            ->keyBy(fn (array $cell): string => $this->firstFilledValue([
+                data_get($cell, 'tcEtiquetaLogica'),
+                data_get($cell, 'tcEtiquetaLogica'),
+                data_get($cell, 'tcCodigoComercial'),
+            ]));
+
+        return [
+            'rows' => $rows,
+            'columns' => $columns,
+            'slots' => collect($rowsIndex)->flatMap(fn (int $row): array => collect($columnsIndex)->map(function (int $column) use ($row, $cells): array {
+                $label = $this->formatPlanogramSlotLabel($row, $column);
+                $cell = $cells->get($label, []);
+
+                return [
+                    'row' => $row,
+                    'column' => $column,
+                    'label' => $label,
+                    'cell_id' => data_get($cell, 'tnPlanogramaCelda'),
+                    'enabled' => $this->isTruthyPlanogramValue(data_get($cell, 'lbEstado')),
+                    'capacity_grams' => data_get($cell, 'tnCapacidadMaxGramos') ?? data_get($cell, 'tnCapacidad') ?? 0,
+                    'physical_code' => $this->firstFilledValue([data_get($cell, 'tcCodigoFisico'), data_get($cell, 'CodigoFisico')]),
+                    'commercial_code' => $this->firstFilledValue([data_get($cell, 'tcEtiquetaLogica'),
+                        data_get($cell, 'tcCodigoComercial'), data_get($cell, 'tcEtiquetaLogica'), $label]),
+                    'product_id' => $this->firstFilledValue([data_get($cell, 'tnProducto'), data_get($cell, 'Producto'), data_get($cell, 'producto')]),
+                ];
+            })->all())->all(),
+            'summary' => sprintf('%d filas x %d columnas', $rows, $columns),
+        ];
+    }
+
+    private function resolvePlanogramDimensions(array $planogram, string $name, string $identifier): array
+    {
+        $columns = $this->firstPositiveInteger([
+            data_get($planogram, 'tnColumnas'), data_get($planogram, 'Columnas'), data_get($planogram, 'columnas'),
+            data_get($planogram, 'Cols'), data_get($planogram, 'cols'), data_get($planogram, 'tnCols'),
+        ]);
+
+        $rows = $this->firstPositiveInteger([
+            data_get($planogram, 'tnFilas'), data_get($planogram, 'Filas'), data_get($planogram, 'filas'),
+            data_get($planogram, 'Rows'), data_get($planogram, 'rows'), data_get($planogram, 'tnRows'),
+        ]);
+
+        if (($columns === null || $rows === null) && preg_match('/(\d{1,2})\s*[xX]\s*(\d{1,2})/', $name.' '.$identifier, $matches) === 1) {
+            $columns ??= (int) $matches[1];
+            $rows ??= (int) $matches[2];
+        }
+
+        return [max($columns ?? 0, 0), max($rows ?? 0, 0)];
+    }
+
+    private function extractPlanogramCellProductItems(array $payload): Collection
+    {
+        $results = collect();
+
+        $walker = function (mixed $value) use (&$walker, &$results): void {
+            if (! is_array($value) || $value === []) {
+                return;
+            }
+
+            if ($this->isListArray($value)) {
+                foreach ($value as $item) {
+                    $walker($item);
+                }
+
+                return;
+            }
+
+            if ($this->isPlanogramCellProductCandidate($value)) {
+                $results->push($value);
+            }
+
+            foreach ($value as $nested) {
+                if (is_array($nested)) {
+                    $walker($nested);
+                }
+            }
+        };
+
+        $walker($payload);
+
+        return $results->filter(fn (mixed $item): bool => is_array($item))->values();
+    }
+
+    private function isPlanogramCellProductCandidate(array $item): bool
+    {
+        if ($this->firstFilledValue([
+            data_get($item, 'tnPlanogramaCelda'), data_get($item, 'PlanogramaCelda'),
+            data_get($item, 'tcCodigoComercial'), data_get($item, 'tcEtiquetaLogica'),
+            data_get($item, 'CodigoComercial'),
+        ]) !== '') {
+            return true;
+        }
+
+        return $this->firstPositiveInteger([
+            data_get($item, 'tnFilaLogica'),
+            data_get($item, 'tnFila'),
+            data_get($item, 'Fila'),
+        ]) !== null
+            && $this->firstPositiveInteger([
+                data_get($item, 'tnColumnaLogica'),
+                data_get($item, 'tnColumna'),
+                data_get($item, 'Columna'),
+            ]) !== null;
+    }
+
+    private function normalizePlanogramLabel(string $value): string
+    {
+        return strtoupper(str_replace(' ', '', trim($value)));
+    }
+
+    private function formatPlanogramSlotLabel(int $row, int $column): string
+    {
+        return chr(65 + (($row - 1) % 26)).$column;
+    }
+    private function responseRequiresReauthentication($response): bool
+    {
+        return in_array($response->status(), [401, 403], true);
+    }
+    private function unauthorizedMachinesData(Request $request): array
+    {
+        return [
+            'columns' => self::MACHINE_SUMMARY_COLUMNS,
+            'paginator' => new LengthAwarePaginator([], 0, self::MACHINES_PER_PAGE, 1, [
+                'path' => $request->url(),
+                'query' => $request->except('page'),
+            ]),
+            'meta' => ['company' => null, 'message' => null, 'total' => 0],
+            'error' => 'La sesion expiro. Vuelve a iniciar sesion.',
+            'unauthorized' => true,
+        ];
+    }
+
+    private function unauthorizedPlanogramData(Request $request, ?int $selectedMachineId = null): array
+    {
+        return [
+            'machine_id' => $selectedMachineId ?? max($request->integer('machine', 1), 1),
+            'selected_planogram_id' => '',
+            'items' => collect(),
+            'machine_options' => collect(),
+            'planogram_options' => collect(),
+            'meta' => ['raw' => [], 'active_count' => 0, 'total' => 0],
+            'error' => 'La sesion expiro. Vuelve a iniciar sesion.',
+            'unauthorized' => true,
+        ];
+    }
+
+    private function buildMachineViewModel(array $machine): array
+    {
+        $location = $this->stringifyBackendValue(data_get($machine, 'Ubicacion'));
+        [$latitude, $longitude] = $this->extractMachineCoordinates($location);
+
+        return [
+            'summary' => [
+                'machine_id' => $this->stringifyBackendValue(data_get($machine, 'Maquina')),
+                'machine_name' => $this->stringifyBackendValue(data_get($machine, 'Nombre')),
+                'machine_status' => $this->mapMachineStatus(data_get($machine, 'Estado')),
+                'machine_location_text' => $this->stringifyBackendValue(data_get($machine, 'UbicacionTexto')),
+                'machine_last_connection' => $this->stringifyBackendValue(data_get($machine, 'UltimaConexion')),
+            ],
+            'details' => $this->normalizeMachineDetails($machine),
+            'map' => [
+                'location' => $location,
+                'embed_url' => $this->buildOpenStreetMapEmbedUrl($latitude, $longitude),
+                'external_url' => $this->buildExternalMapUrl($latitude, $longitude),
+            ],
+        ];
+    }
+
+    private function normalizeMachineDetails(array $machine): array
+    {
+        $details = [];
+
+        foreach ($machine as $key => $value) {
+            if (in_array($key, ['Latitud', 'Longitud'], true)) {
+                continue;
+            }
+
+            $details[] = [
+                'key' => $this->detailLabel((string) $key),
+                'value' => $key === 'Estado'
+                    ? $this->mapMachineStatus($value)
+                    : $this->stringifyBackendValue($value),
+            ];
+        }
+
+        return $details;
+    }
+
+    private function detailLabel(string $key): string
+    {
+        return match ($key) {
+            'Maquina' => 'ID MAQUINA',
+            'Nombre' => 'NOMBRE',
+            'Estado' => 'ESTADO',
+            'UbicacionTexto' => 'UBICACION',
+            'Ubicacion' => 'UBICACION GPS',
+            'UltimaConexion' => 'ULTIMA CONEXION',
+            'created_at' => 'Creado el',
+            'updated_at' => 'Actualizado en',
+            default => $key,
+        };
+    }
+
+    private function mapMachineStatus(mixed $value): string
+    {
+        return match ((string) $value) {
+            '1' => 'Activa',
+            '0' => 'Desconectada',
+            default => $this->stringifyBackendValue($value),
+        };
+    }
+
+    private function extractMachineCoordinates(string $location): array
+    {
+        if ($location === '' || preg_match('/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/', $location, $matches) !== 1) {
+            return ['', ''];
+        }
+
+        return [$matches[1], $matches[2]];
+    }
+
+    private function buildOpenStreetMapEmbedUrl(string $latitude, string $longitude): ?string
+    {
+        if ($latitude === '' || $longitude === '' || ! is_numeric($latitude) || ! is_numeric($longitude)) {
+            return null;
+        }
+
+        $lat = (float) $latitude;
+        $lon = (float) $longitude;
+        $delta = 0.005;
+        $bbox = implode(',', [
+            $lon - $delta,
+            $lat - $delta,
+            $lon + $delta,
+            $lat + $delta,
+        ]);
+        $query = http_build_query([
+            'bbox' => $bbox,
+            'layer' => 'mapnik',
+            'marker' => $lat.','.$lon,
+        ]);
+
+        return 'https://www.openstreetmap.org/export/embed.html?'.$query;
+    }
+
+    private function buildExternalMapUrl(string $latitude, string $longitude): ?string
+    {
+        if ($latitude === '' || $longitude === '' || ! is_numeric($latitude) || ! is_numeric($longitude)) {
+            return null;
+        }
+
+        return 'https://www.openstreetmap.org/?mlat='
+            .rawurlencode($latitude)
+            .'&mlon='
+            .rawurlencode($longitude)
+            .'#map=17/'
+            .rawurlencode($latitude)
+            .'/'.rawurlencode($longitude);
+    }
+
+    private function stringifyBackendValue(mixed $value): string
+    {
+        if ($value === null) {
+            return '';
+        }
+
+        if (is_scalar($value)) {
+            return (string) $value;
+        }
+
+        return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
+    }
+
+    private function firstFilledValue(array $candidates): string
+    {
+        foreach ($candidates as $candidate) {
+            $value = $this->stringifyBackendValue($candidate);
+
+            if ($value !== '') {
+                return $value;
+            }
+        }
+
+        return '';
+    }
+
+    private function firstPositiveInteger(array $candidates): ?int
+    {
+        foreach ($candidates as $candidate) {
+            if (is_numeric($candidate) && (int) $candidate > 0) {
+                return (int) $candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private function isTruthyPlanogramValue(mixed $value): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        $normalized = strtolower(trim($this->stringifyBackendValue($value)));
+
+        return in_array($normalized, ['1', 'true', 'activo', 'activa', 'active', 'si', 'yes'], true);
+    }
+
+    private function isListArray(array $value): bool
+    {
+        if ($value === []) {
+            return true;
+        }
+
+        return array_keys($value) === range(0, count($value) - 1);
+    }
+    private function disabledMachinesData(Request $request, ?string $message = null): array
+    {
+        return [
+            'columns' => self::MACHINE_SUMMARY_COLUMNS,
+            'paginator' => new LengthAwarePaginator([], 0, self::MACHINES_PER_PAGE, 1, [
+                'path' => $request->url(),
+                'query' => $request->except('page'),
+            ]),
+            'meta' => ['company' => null, 'message' => null, 'total' => 0],
+            'error' => $message ?? 'Modulo de maquinas en migracion. Endpoint legacy deshabilitado temporalmente.',
+            'unauthorized' => false,
+        ];
+    }
+    private function disabledPlanogramData(Request $request, ?string $message = null): array
+    {
+        return [
+            'machine_id' => max($request->integer('machine', 1), 1),
+            'selected_planogram_id' => '',
+            'items' => collect(),
+            'machine_options' => collect(),
+            'planogram_options' => collect(),
+            'meta' => ['raw' => [], 'active_count' => 0, 'total' => 0],
+            'error' => $message ?? 'Modulo de planograma en migracion. Endpoint legacy deshabilitado temporalmente.',
+            'unauthorized' => false,
+        ];
+    }
+    private function isEndpointEnabled(string $endpoint): bool
+    {
+        return (bool) config('services.boxipago.endpoints.'.$endpoint, false);
+    }
+}
+
+

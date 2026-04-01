@@ -28,6 +28,17 @@ class LoginController extends Controller
 
     public function store(Request $request): RedirectResponse
     {
+        if (! (bool) config('services.boxipago.endpoints.login', true)) {
+            return back()->withErrors([
+                'tcCorreo' => 'El acceso por API de login esta deshabilitado por configuracion.',
+            ]);
+        }
+
+        if (! filled((string) config('services.boxipago.login_url'))) {
+            return back()->withErrors([
+                'tcCorreo' => 'No se configuro la URL de login del backend.',
+            ]);
+        }
         $credentials = $request->validate([
             'tcCorreo' => ['required', 'email'],
             'tcPassword' => ['required', 'string'],
@@ -90,7 +101,7 @@ class LoginController extends Controller
                 $response->header('Authorization'),
                 $response->header('authorization'),
             ]),
-            'expires_at' => data_get($payload, 'ltExpiraToken'),
+            'expires_at' => $this->resolveExpiresAt($payload),
             'email' => $credentials['tcCorreo'],
             'payload' => $payload,
         ]);
@@ -134,15 +145,24 @@ class LoginController extends Controller
             data_get($payload, 'tcTokenAccess'),
             data_get($payload, 'token'),
             data_get($payload, 'access_token'),
+            data_get($payload, 'accessToken'),
             data_get($payload, 'bearer_token'),
             data_get($payload, 'plainTextToken'),
             data_get($payload, 'plain_text_token'),
             data_get($payload, 'data.tcTokenAccess'),
             data_get($payload, 'data.token'),
             data_get($payload, 'data.access_token'),
+            data_get($payload, 'data.accessToken'),
             data_get($payload, 'data.bearer_token'),
             data_get($payload, 'data.plainTextToken'),
             data_get($payload, 'data.plain_text_token'),
+            data_get($payload, 'values.tcTokenAccess'),
+            data_get($payload, 'values.token'),
+            data_get($payload, 'values.access_token'),
+            data_get($payload, 'values.accessToken'),
+            data_get($payload, 'values.bearer_token'),
+            data_get($payload, 'values.plainTextToken'),
+            data_get($payload, 'values.plain_text_token'),
             data_get($payload, 'authorization.token'),
             data_get($payload, 'authorisation.token'),
             data_get($payload, 'authorization'),
@@ -150,6 +170,7 @@ class LoginController extends Controller
             data_get($payload, 'original.tcTokenAccess'),
             data_get($payload, 'original.token'),
             data_get($payload, 'original.access_token'),
+            data_get($payload, 'original.accessToken'),
             data_get($payload, 'original.plainTextToken'),
             data_get($payload, 'original.plain_text_token'),
             ...$headerCandidates,
@@ -176,8 +197,13 @@ class LoginController extends Controller
     {
         $type = data_get($payload, 'tcTokenType')
             ?? data_get($payload, 'token_type')
+            ?? data_get($payload, 'tokenType')
             ?? data_get($payload, 'data.tcTokenType')
-            ?? data_get($payload, 'data.token_type');
+            ?? data_get($payload, 'data.token_type')
+            ?? data_get($payload, 'data.tokenType')
+            ?? data_get($payload, 'values.tcTokenType')
+            ?? data_get($payload, 'values.token_type')
+            ?? data_get($payload, 'values.tokenType');
 
         if (is_string($type) && trim($type) !== '') {
             return trim($type);
@@ -200,4 +226,34 @@ class LoginController extends Controller
 
         return $token;
     }
+
+    private function resolveExpiresAt(array $payload): ?string
+    {
+        $expiresAt = data_get($payload, 'ltExpiraToken')
+            ?? data_get($payload, 'expires_at')
+            ?? data_get($payload, 'expiresAt')
+            ?? data_get($payload, 'values.ltExpiraToken')
+            ?? data_get($payload, 'values.expires_at')
+            ?? data_get($payload, 'values.expiresAt');
+
+        if (is_string($expiresAt) && trim($expiresAt) !== '') {
+            return trim($expiresAt);
+        }
+
+        $expiresInMinutes = data_get($payload, 'expiresInMinutes')
+            ?? data_get($payload, 'expires_in_minutes')
+            ?? data_get($payload, 'values.expiresInMinutes')
+            ?? data_get($payload, 'values.expires_in_minutes');
+
+        if (is_numeric($expiresInMinutes)) {
+            $minutes = (int) $expiresInMinutes;
+
+            if ($minutes > 0) {
+                return Carbon::now()->addMinutes($minutes)->toDateTimeString();
+            }
+        }
+
+        return null;
+    }
 }
+

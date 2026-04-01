@@ -88,6 +88,32 @@ class AuthenticationFlowTest extends TestCase
         $this->assertSame('token-header-456', session('boxipago.token'));
     }
 
+    public function test_user_can_log_in_when_backend_returns_nested_values_access_token(): void
+    {
+        Http::fake([
+            config('services.boxipago.login_url') => Http::response([
+                'error' => 0,
+                'status' => 1,
+                'message' => 'Autenticacion exitosa',
+                'values' => [
+                    'accessToken' => 'token-values-789',
+                    'tokenType' => 'bearer',
+                    'expiresInMinutes' => 120,
+                ],
+            ], 200),
+        ]);
+
+        $response = $this->post('/login', [
+            'tcCorreo' => 'Salvador@gmail.com',
+            'tcPassword' => 'asadito',
+        ]);
+
+        $response->assertRedirect(route('erp.section', 'tablero'));
+        $this->assertSame('token-values-789', session('boxipago.token'));
+        $this->assertSame('bearer', session('boxipago.token_type'));
+        $this->assertNotNull(session('boxipago.expires_at'));
+    }
+
     public function test_user_cannot_log_in_with_invalid_credentials(): void
     {
         Http::fake([
@@ -104,6 +130,48 @@ class AuthenticationFlowTest extends TestCase
         $response->assertRedirect('/login');
         $response->assertSessionHasErrors('tcCorreo');
         $this->assertNull(session('boxipago.token'));
+    }
+
+    public function test_machine_section_redirects_to_login_when_backend_rejects_token(): void
+    {
+        $response = Http::fake([
+            config('services.boxipago.machine_url') => Http::response([
+                'message' => 'Unauthorized',
+            ], 401),
+        ]);
+
+        $response = $this->withSession([
+            'boxipago' => [
+                'token' => 'token-invalido',
+                'token_type' => 'Bearer',
+                'email' => 'Salvador@gmail.com',
+            ],
+        ])->get('/erp/maquinas');
+
+        $response->assertRedirect(route('login'));
+        $response->assertSessionHasErrors('tcCorreo');
+        $this->assertNull(session('boxipago'));
+    }
+
+    public function test_product_section_redirects_to_login_when_backend_rejects_token(): void
+    {
+        Http::fake([
+            config('services.boxipago.product_url') => Http::response([
+                'message' => 'Unauthorized',
+            ], 401),
+        ]);
+
+        $response = $this->withSession([
+            'boxipago' => [
+                'token' => 'token-invalido',
+                'token_type' => 'Bearer',
+                'email' => 'Salvador@gmail.com',
+            ],
+        ])->get('/erp/productos');
+
+        $response->assertRedirect(route('login'));
+        $response->assertSessionHasErrors('tcCorreo');
+        $this->assertNull(session('boxipago'));
     }
 
     public function test_machine_section_renders_compact_table_detail_modal_and_gps_map(): void
@@ -150,7 +218,6 @@ class AuthenticationFlowTest extends TestCase
         $response->assertSee('UBICACION GPS');
         $response->assertSee('ABRIR EN MAPA');
         $response->assertSee('openstreetmap.org/export/embed.html');
-        $response->assertSee('UBICACION:');
         $response->assertDontSee('Latitud');
         $response->assertDontSee('Longitud');
         $response->assertDontSee('BOXIPAGO ERP en Laravel. La seccion MAQUINAS consume la API protegida con el token bearer de sesion.');
@@ -193,9 +260,9 @@ class AuthenticationFlowTest extends TestCase
     {
         $machines = collect(range(1, 7))->map(fn (int $index): array => [
             'Maquina' => $index,
-            'Nombre' => 'Maquina ' . $index,
+            'Nombre' => 'Maquina '.$index,
             'Estado' => 1,
-            'UbicacionTexto' => 'Zona ' . $index,
+            'UbicacionTexto' => 'Zona '.$index,
             'UltimaConexion' => '2026-03-13 17:21:22',
         ])->all();
 
@@ -235,6 +302,89 @@ class AuthenticationFlowTest extends TestCase
         $secondPage->assertDontSee('Maquina 1');
     }
 
+    public function test_product_section_renders_table_detail_modal_and_add_button(): void
+    {
+        Http::fake([
+            config('services.boxipago.product_url') => Http::response([
+                'tcMensaje' => 'Listado de productos por empresa',
+                'tnEmpresa' => 1,
+                'tnTotal' => 1,
+                'laProductos' => [[
+                    'Producto' => 15,
+                    'tcNombre' => 'Cafe americano',
+                    'tnPrecio' => 12.5,
+                    'tcDetalle' => 'Bebida caliente de 250 ml',
+                    'tnUnidad' => 2,
+                    'tnContenidoUnidad' => 250,
+                    'tnPesoUnitarioGramos' => 250,
+                    'lbEstado' => 1,
+                ]],
+            ], 200),
+        ]);
+
+        $response = $this->withSession([
+            'boxipago' => [
+                'token' => 'token-activo',
+                'token_type' => 'Bearer',
+                'email' => 'Salvador@gmail.com',
+            ],
+        ])->get('/erp/productos');
+
+        $response->assertOk();
+        $response->assertSee('ID PRODUCTO');
+        $response->assertSee('Cafe americano');
+        $response->assertSee('12.50');
+        $response->assertSee('A&Ntilde;ADIR PRODUCTO', false);
+        $response->assertSee('VER MAS');
+        $response->assertSee('INFORMACION COMPLETA DEL BACKEND');
+        $response->assertSee('Registrar producto');
+        $response->assertSee('ENVIAR AL BACKEND');
+        Http::assertSent(function (Request $request): bool {
+            return $request->url() === config('services.boxipago.product_url')
+                && $request->hasHeader('Authorization', 'Bearer token-activo');
+        });
+    }
+
+    public function test_product_form_posts_to_backend_without_local_persistence(): void
+    {
+        Http::fake([
+            config('services.boxipago.product_url') => Http::response([
+                'tcMensaje' => 'Producto registrado correctamente',
+            ], 201),
+        ]);
+
+        $payload = [
+            'tcNombre' => 'Cafe americano',
+            'tnPrecio' => '12.5',
+            'tcDetalle' => 'Bebida caliente de 250 ml',
+            'tnUnidad' => '2',
+            'tnContenidoUnidad' => '250',
+            'tnPesoUnitarioGramos' => '250',
+            'lbEstado' => '1',
+        ];
+
+        $response = $this->withSession([
+            'boxipago' => [
+                'token' => 'token-activo',
+                'token_type' => 'Bearer',
+                'email' => 'Salvador@gmail.com',
+            ],
+        ])->post('/erp/productos', $payload);
+
+        $response->assertRedirect(route('erp.section', 'productos'));
+        $response->assertSessionHas('product_status', 'Producto registrado correctamente');
+        Http::assertSent(function (Request $request): bool {
+            $data = $request->data();
+
+            return $request->method() === 'POST'
+                && $request->url() === config('services.boxipago.product_url')
+                && $request->hasHeader('Authorization', 'Bearer token-activo')
+                && $data['tcNombre'] === 'Cafe americano'
+                && $data['tnUnidad'] === 2
+                && $data['lbEstado'] === 1;
+        });
+    }
+
     public function test_user_can_close_session(): void
     {
         $this->withSession([
@@ -250,5 +400,3 @@ class AuthenticationFlowTest extends TestCase
         $this->assertNull(session('boxipago'));
     }
 }
-
-

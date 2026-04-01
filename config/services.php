@@ -1,5 +1,21 @@
 <?php
 
+$boxipagoBaseUrl = rtrim((string) env('BOXIPAGO_BASE_URL', ''), '/');
+$boxipagoApiPrefix = '/'.trim((string) env('BOXIPAGO_API_PREFIX', '/api'), '/');
+$boxipagoApiBaseUrl = $boxipagoBaseUrl === ''
+    ? ''
+    : $boxipagoBaseUrl.$boxipagoApiPrefix;
+
+$boxipagoEndpoint = static fn (string $path): string => $boxipagoApiBaseUrl === ''
+    ? ''
+    : $boxipagoApiBaseUrl.'/'.ltrim($path, '/');
+
+$toBool = static fn (string $key, bool $default): bool => filter_var(
+    env($key, $default),
+    FILTER_VALIDATE_BOOL,
+    FILTER_NULL_ON_FAILURE,
+) ?? $default;
+
 return [
 
     /*
@@ -35,10 +51,22 @@ return [
     ],
 
     'boxipago' => [
-        'login_url' => env('BOXIPAGO_LOGIN_URL', 'http://172.16.13.10:8000/api/login'),
-        'machine_url' => env('BOXIPAGO_MACHINE_URL', 'http://172.16.13.10:8000/api/maquina'),
-        'planogram_url' => env('BOXIPAGO_PLANOGRAM_URL', 'http://172.16.13.10:8000/api/planograma/maquina'),
+        'base_url' => $boxipagoBaseUrl,
+        'api_prefix' => $boxipagoApiPrefix,
+        'api_base_url' => $boxipagoApiBaseUrl,
+        'login_url' => (string) env('BOXIPAGO_LOGIN_URL', $boxipagoEndpoint('login')),
+        'machine_url' => (string) env('BOXIPAGO_MACHINE_URL', $boxipagoEndpoint('maquina')),
+        'product_url' => (string) env('BOXIPAGO_PRODUCT_URL', $boxipagoEndpoint('producto')),
+        'planogram_url' => (string) env('BOXIPAGO_PLANOGRAM_MACHINE_URL', $boxipagoEndpoint('planograma/maquina')),
+        'planogram_index_url' => (string) env('BOXIPAGO_PLANOGRAM_URL', $boxipagoEndpoint('planograma')),
+        'planogram_store_url' => (string) env('BOXIPAGO_PLANOGRAM_STORE_URL', $boxipagoEndpoint('planograma')),
         'timeout' => (int) env('BOXIPAGO_TIMEOUT', 10),
+        'endpoints' => [
+            'login' => $toBool('BOXIPAGO_ENDPOINT_LOGIN_ENABLED', true),
+            'products' => $toBool('BOXIPAGO_ENDPOINT_PRODUCTS_ENABLED', false),
+            'machines' => $toBool('BOXIPAGO_ENDPOINT_MACHINES_ENABLED', false),
+            'planograms' => $toBool('BOXIPAGO_ENDPOINT_PLANOGRAMS_ENABLED', false),
+        ],
     ],
 
 ];
