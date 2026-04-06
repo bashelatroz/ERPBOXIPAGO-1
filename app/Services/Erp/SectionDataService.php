@@ -23,6 +23,21 @@ class SectionDataService
         'has_pin' => 'TIENE PIN',
         'created_at' => 'FECHA CREACION',
     ];
+
+    private const SALES_PER_PAGE = 10;
+
+    private const SALES_DEFAULT_COLUMNS = [
+        'tnPedido' => 'PEDIDO',
+        'tnVenta' => 'VENTA',
+        'tcMaquina' => 'MAQUINA',
+        'tcProducto' => 'PRODUCTO',
+        'tcCodigoCelda' => 'CELDA',
+        'tnCantidad' => 'CANTIDAD',
+        'tnPrecioTotal' => 'TOTAL',
+        'tcEstado' => 'ESTADO',
+        'ltFechaCreacion' => 'FECHA',
+    ];
+
     public function getMachinesData(Request $request): array
     {
         if (! $this->isEndpointEnabled('machines')) {
@@ -105,6 +120,199 @@ class SectionDataService
         ];
     }
 
+
+    public function getSalesData(Request $request): array
+    {
+        if (! $this->isEndpointEnabled('sales')) {
+            return $this->disabledSalesData($request);
+        }
+
+        if (! filled((string) config('services.boxipago.sales_url'))) {
+            return $this->disabledSalesData($request, 'No se configuro la URL de ventas del backend.');
+        }
+
+        $payload = [];
+        $error = null;
+        $sessionData = $request->session()->get('boxipago', []);
+        $token = data_get($sessionData, 'token');
+        $tokenType = data_get($sessionData, 'token_type', 'Bearer');
+        $selectedMachine = trim((string) $request->query('tnMaquina', ''));
+        $selectedProduct = trim((string) $request->query('tnProducto', ''));
+        $selectedDateFrom = trim((string) $request->query('fechaDesde', ''));
+        $selectedDateTo = trim((string) $request->query('fechaHasta', ''));
+
+        $buildSalesResult = function (array $rawRows, array $payloadSource, ?string $errorMessage, bool $skipApiHydration) use (
+            $request,
+            $token,
+            $tokenType,
+            $selectedMachine,
+            $selectedProduct,
+            $selectedDateFrom,
+            $selectedDateTo,
+        ): array {
+            $rows = collect($rawRows)
+                ->filter(fn (mixed $sale): bool => is_array($sale))
+                ->sortByDesc(fn (array $sale): int => (int) $this->firstFilledValue([
+                    data_get($sale, 'taPedido.tnPedido'),
+                    data_get($sale, 'tnPedido'),
+                    data_get($sale, 'taVenta.tnVenta'),
+                    data_get($sale, 'tnVenta'),
+                ]))
+                ->values();
+
+            $filterOptions = $this->buildSalesFilterOptions($rows->all());
+
+            $filtered = $rows->filter(function (array $sale) use ($selectedMachine, $selectedProduct, $selectedDateFrom, $selectedDateTo): bool {
+                if ($selectedMachine !== '' && $this->extractSaleMachineFilterValue($sale) !== $selectedMachine) {
+                    return false;
+                }
+
+                if (! $this->saleMatchesProductFilter($sale, $selectedProduct)) {
+                    return false;
+                }
+
+                return $this->saleMatchesDateRange($sale, $selectedDateFrom, $selectedDateTo);
+            })->values();
+
+            $expandedRows = $filtered->flatMap(function (array $sale): array {
+                $details = $this->extractSaleDetails($sale);
+
+                if ($details === []) {
+                    return [[
+                        'sale' => $sale,
+                        'detail' => null,
+                    ]];
+                }
+
+                return array_map(fn (array $detail): array => [
+                    'sale' => $sale,
+                    'detail' => $detail,
+                ], $details);
+            })->values();
+
+            $totalRows = $expandedRows->count();
+            $lastPage = max((int) ceil(max($totalRows, 1) / self::SALES_PER_PAGE), 1);
+            $currentPage = min(max($request->integer('page', 1), 1), $lastPage);
+
+            $pageSales = $expandedRows->forPage($currentPage, self::SALES_PER_PAGE)->values();
+            $machineNamesById = $this->resolveSalesMachineNames($filtered->all());
+
+            if (! $skipApiHydration && filled($token)) {
+                $machineNamesById = $this->hydrateSalesMachineNamesFromApi(
+                    $filtered->all(),
+                    $machineNamesById,
+                    $token,
+                    filled($tokenType) ? $tokenType : 'Bearer',
+                );
+            }
+
+            $sales = $pageSales->map(fn (array $row): array => $this->buildSaleViewModel(
+                $row['sale'],
+                $machineNamesById,
+                is_array($row['detail'] ?? null) ? $row['detail'] : null,
+            ))->values();
+
+            return [
+                'columns' => self::SALES_DEFAULT_COLUMNS,
+                'paginator' => new LengthAwarePaginator(
+                    $sales,
+                    $totalRows,
+                    self::SALES_PER_PAGE,
+                    $currentPage,
+                    ['path' => $request->url(), 'query' => $request->except('page')],
+                ),
+                'meta' => [
+                    'message' => data_get($payloadSource, 'message', data_get($payloadSource, 'tcMensaje')),
+                    'total' => (int) data_get($payloadSource, 'values.total', $totalRows),
+                    'filtered_total' => $totalRows,
+                    'filters' => [
+                        'tnMaquina' => $selectedMachine,
+                        'tnProducto' => $selectedProduct,
+                        'fechaDesde' => $selectedDateFrom,
+                        'fechaHasta' => $selectedDateTo,
+                    ],
+                    'filter_options' => $filterOptions,
+                ],
+                'error' => $errorMessage,
+                'unauthorized' => false,
+            ];
+        };
+
+        if (! filled($token)) {
+            return $this->disabledSalesData($request, 'No hay un token activo para consultar las ventas.');
+        }
+
+        try {
+            $response = Http::acceptJson()
+                ->withHeaders(['Content-Type' => 'application/json'])
+                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
+                ->timeout(config('services.boxipago.timeout'))
+                ->get(config('services.boxipago.sales_url'));
+
+            if ($response->successful()) {
+                $payload = $response->json();
+                $payload = is_array($payload) ? $payload : [];
+                $rowsSource = $this->extractSalesItems($payload);
+
+                $request->session()->put('boxipago.sales_last_success', [
+                    'payload' => $payload,
+                    'rows' => $rowsSource,
+                    'cached_at' => now()->toDateTimeString(),
+                ]);
+
+                return $buildSalesResult($rowsSource, $payload, null, false);
+            }
+
+            if ($this->responseRequiresReauthentication($response)) {
+                return $this->unauthorizedSalesData($request);
+            }
+
+            $error = 'No se pudo obtener el listado de ventas desde BOXIPAGO.';
+        } catch (ConnectionException $exception) {
+            Log::warning('ERP ventas sin conexion', [
+                'endpoint' => config('services.boxipago.sales_url'),
+                'message' => $exception->getMessage(),
+            ]);
+
+            $error = str_contains(strtolower($exception->getMessage()), 'curl error 28')
+                ? 'La API de ventas tardo demasiado en responder (timeout). Endpoint: '.config('services.boxipago.sales_url')
+                : 'No se pudo conectar con la API de ventas de BOXIPAGO. Endpoint: '.config('services.boxipago.sales_url');
+        }
+
+        $cachedSales = $request->session()->get('boxipago.sales_last_success');
+        if (is_array($cachedSales) && is_array(data_get($cachedSales, 'rows'))) {
+            $cacheDate = (string) data_get($cachedSales, 'cached_at', '');
+            $cacheLabel = $cacheDate !== '' ? ' (cache: '.$cacheDate.')' : '';
+            return $buildSalesResult(
+                data_get($cachedSales, 'rows', []),
+                is_array(data_get($cachedSales, 'payload')) ? data_get($cachedSales, 'payload') : [],
+                ($error ?? 'No se pudo actualizar ventas en tiempo real.').' Mostrando ultimo resultado guardado'.$cacheLabel.'.',
+                true,
+            );
+        }
+
+        return [
+            'columns' => self::SALES_DEFAULT_COLUMNS,
+            'paginator' => new LengthAwarePaginator([], 0, self::SALES_PER_PAGE, 1, [
+                'path' => $request->url(),
+                'query' => $request->except('page'),
+            ]),
+            'meta' => [
+                'message' => data_get($payload, 'message', data_get($payload, 'tcMensaje')),
+                'total' => 0,
+                'filtered_total' => 0,
+                'filters' => [
+                    'tnMaquina' => $selectedMachine,
+                    'tnProducto' => $selectedProduct,
+                    'fechaDesde' => $selectedDateFrom,
+                    'fechaHasta' => $selectedDateTo,
+                ],
+                'filter_options' => ['maquinas' => [], 'productos' => []],
+            ],
+            'error' => $error,
+            'unauthorized' => false,
+        ];
+    }
     public function getPlanogramData(Request $request): array
     {
         if (! $this->isEndpointEnabled('planograms')) {
@@ -541,6 +749,382 @@ class SectionDataService
         return is_array($firstPlanogram)
             ? $this->stringifyBackendValue(data_get($firstPlanogram, 'identifier'))
             : '';
+    }
+
+
+    private function extractSalesItems(array $payload): array
+    {
+        $candidates = [
+            data_get($payload, 'values.ventas'),
+            data_get($payload, 'values.items'),
+            data_get($payload, 'ventas'),
+            data_get($payload, 'items'),
+            data_get($payload, 'data.ventas'),
+            data_get($payload, 'data.items'),
+            data_get($payload, 'data'),
+            data_get($payload, 'results'),
+            $payload,
+        ];
+
+        foreach ($candidates as $candidate) {
+            if (is_array($candidate) && $this->isListArray($candidate)) {
+                return array_values(array_filter($candidate, fn (mixed $item): bool => is_array($item)));
+            }
+        }
+
+        return [];
+    }
+
+    private function buildSalesFilterOptions(array $sales): array
+    {
+        $machineOptions = collect($sales)
+            ->map(fn (array $sale): array => [
+                'value' => $this->extractSaleMachineFilterValue($sale),
+                'label' => $this->firstFilledValue([
+                    data_get($sale, 'taPedido.tcCodigoMaquina'),
+                    data_get($sale, 'tcCodigoMaquina'),
+                    data_get($sale, 'tcMaquina'),
+                ]),
+            ])
+            ->filter(fn (array $row): bool => $row['value'] !== '' && $row['label'] !== '')
+            ->unique('value')
+            ->sortBy('label', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values()
+            ->all();
+
+        $productOptions = collect($sales)
+            ->flatMap(function (array $sale): array {
+                $details = $this->extractSaleDetails($sale);
+                if ($details !== []) {
+                    return collect($details)->map(fn (array $detail): array => [
+                        'value' => $this->firstFilledValue([data_get($detail, 'tnProducto'), data_get($detail, 'tcProducto')]),
+                        'label' => $this->firstFilledValue([data_get($detail, 'tcProducto'), data_get($detail, 'tcNombreProducto')]),
+                    ])->all();
+                }
+
+                return [[
+                    'value' => $this->firstFilledValue([data_get($sale, 'tnProducto'), data_get($sale, 'tcProducto')]),
+                    'label' => $this->firstFilledValue([data_get($sale, 'tcProducto'), data_get($sale, 'tcNombreProducto')]),
+                ]];
+            })
+            ->filter(fn (array $row): bool => $row['value'] !== '' && $row['label'] !== '')
+            ->unique('value')
+            ->sortBy('label', SORT_NATURAL | SORT_FLAG_CASE)
+            ->values()
+            ->all();
+
+        return [
+            'maquinas' => $machineOptions,
+            'productos' => $productOptions,
+        ];
+    }
+
+    private function extractSaleMachineFilterValue(array $sale): string
+    {
+        return $this->firstFilledValue([
+            data_get($sale, 'taPedido.tnMaquina'),
+            data_get($sale, 'tnMaquina'),
+            data_get($sale, 'maquina.tnMaquina'),
+        ]);
+    }
+
+    private function saleMatchesProductFilter(array $sale, string $selectedProduct): bool
+    {
+        if ($selectedProduct === '') {
+            return true;
+        }
+
+        foreach ($this->extractSaleDetails($sale) as $detail) {
+            $value = $this->firstFilledValue([data_get($detail, 'tnProducto'), data_get($detail, 'tcProducto')]);
+            if ($value === $selectedProduct) {
+                return true;
+            }
+        }
+
+        return $this->firstFilledValue([data_get($sale, 'tnProducto'), data_get($sale, 'tcProducto')]) === $selectedProduct;
+    }
+
+    private function saleMatchesDateRange(array $sale, string $dateFrom, string $dateTo): bool
+    {
+        if ($dateFrom === '' && $dateTo === '') {
+            return true;
+        }
+
+        $rawDate = $this->firstFilledValue([
+            data_get($sale, 'taVenta.ltFechaCreacion'),
+            data_get($sale, 'taPedido.ltFechaCreacion'),
+            data_get($sale, 'ltFechaCreacion'),
+        ]);
+
+        if ($rawDate === '') {
+            return false;
+        }
+
+        $saleDate = strtotime(substr($rawDate, 0, 10));
+        if ($saleDate === false) {
+            return false;
+        }
+
+        if ($dateFrom !== '') {
+            $fromTime = strtotime($dateFrom);
+            if ($fromTime !== false && $saleDate < $fromTime) {
+                return false;
+            }
+        }
+
+        if ($dateTo !== '') {
+            $toTime = strtotime($dateTo);
+            if ($toTime !== false && $saleDate > $toTime) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private function resolveSalesMachineNames(array $rawSales): array
+    {
+        $machineNamesById = [];
+
+        foreach ($rawSales as $sale) {
+            if (! is_array($sale)) {
+                continue;
+            }
+
+            $machineId = $this->extractSaleMachineFilterValue($sale);
+            if ($machineId === '') {
+                continue;
+            }
+
+            $machineName = $this->firstFilledValue([
+                data_get($sale, 'taPedido.tcCodigoMaquina'),
+                data_get($sale, 'tcCodigoMaquina'),
+                data_get($sale, 'tcMaquina'),
+            ]);
+
+            if ($machineName !== '') {
+                $machineNamesById[$machineId] = $machineName;
+            }
+        }
+
+        return $machineNamesById;
+    }
+
+
+    private function hydrateSalesMachineNamesFromApi(
+        array $rawSales,
+        array $machineNamesById,
+        string $token,
+        string $tokenType,
+    ): array {
+        $missingMachineIds = collect($rawSales)
+            ->filter(fn (mixed $sale): bool => is_array($sale))
+            ->map(fn (array $sale): string => $this->extractSaleMachineFilterValue($sale))
+            ->filter(fn (string $machineId): bool => $machineId !== '' && ! array_key_exists($machineId, $machineNamesById))
+            ->unique()
+            ->values();
+
+        if ($missingMachineIds->isEmpty() || ! filled((string) config('services.boxipago.machine_url'))) {
+            return $machineNamesById;
+        }
+
+        try {
+            $response = Http::acceptJson()
+                ->withHeaders(['Content-Type' => 'application/json'])
+                ->withToken($token, $tokenType)
+                ->timeout(config('services.boxipago.timeout'))
+                ->get(config('services.boxipago.machine_url'));
+
+            if (! $response->successful()) {
+                return $machineNamesById;
+            }
+
+            $payload = $response->json();
+            $payload = is_array($payload) ? $payload : [];
+            $machines = collect($this->extractMachineItems($payload));
+
+            $resolvedFromApi = $machines
+                ->filter(fn (mixed $machine): bool => is_array($machine))
+                ->mapWithKeys(function (array $machine): array {
+                    $machineId = $this->firstFilledValue([
+                        data_get($machine, 'tnMaquina'),
+                        data_get($machine, 'Maquina'),
+                    ]);
+                    $machineName = $this->firstFilledValue([
+                        data_get($machine, 'tcCodigo'),
+                        data_get($machine, 'Nombre'),
+                        data_get($machine, 'tcNombre'),
+                    ]);
+
+                    if ($machineId === '' || $machineName === '') {
+                        return [];
+                    }
+
+                    return [$machineId => $machineName];
+                })
+                ->all();
+
+            foreach ($missingMachineIds as $machineId) {
+                if (isset($resolvedFromApi[$machineId])) {
+                    $machineNamesById[$machineId] = $resolvedFromApi[$machineId];
+                }
+            }
+        } catch (ConnectionException) {
+            // If machine lookup API is down, keep the data as-is without blocking sales rendering.
+        }
+
+        return $machineNamesById;
+    }
+
+    private function buildSaleViewModel(array $sale, array $machineNamesById = [], ?array $selectedDetail = null): array
+    {
+        $details = collect($this->extractSaleDetails($sale));
+        $detail = $selectedDetail;
+
+        if ($detail === null) {
+            $firstDetail = $details->first(fn (mixed $item): bool => is_array($item));
+            $detail = is_array($firstDetail) ? $firstDetail : null;
+        }
+
+        $machineId = $this->extractSaleMachineFilterValue($sale);
+        $machineName = $this->firstFilledValue([
+            data_get($machineNamesById, $machineId),
+            data_get($sale, 'taPedido.tcCodigoMaquina'),
+            data_get($sale, 'tcCodigoMaquina'),
+            data_get($sale, 'tcMaquina'),
+        ]);
+
+        return [
+            'summary' => [
+                'tnPedido' => $this->firstFilledValue([data_get($sale, 'taPedido.tnPedido'), data_get($sale, 'tnPedido')]),
+                'tnVenta' => $this->firstFilledValue([data_get($sale, 'taVenta.tnVenta'), data_get($sale, 'tnVenta')]),
+                'tcMaquina' => $machineName,
+                'tcProducto' => $this->firstFilledValue([
+                    data_get($detail, 'tcProducto'),
+                    data_get($detail, 'tcNombreProducto'),
+                ]),
+                'tcCodigoCelda' => $this->firstFilledValue([
+                    data_get($detail, 'tcCodigoCelda'),
+                    data_get($detail, 'tnCelda'),
+                ]),
+                'tnCantidad' => $this->firstFilledValue([
+                    data_get($detail, 'tnCantidad'),
+                ]),
+                'tnPrecioTotal' => $this->firstFilledValue([
+                    data_get($detail, 'tnPrecioTotal'),
+                    data_get($sale, 'taVenta.tnMontoTotal'),
+                    data_get($sale, 'taPedido.tnMontoTotal'),
+                    data_get($sale, 'taPago.tnMontoTotal'),
+                    data_get($sale, 'tnMontoTotal'),
+                ]),
+                'tcEstado' => $this->resolveSaleStatus($sale),
+                'ltFechaCreacion' => $this->firstFilledValue([
+                    data_get($sale, 'taVenta.ltFechaCreacion'),
+                    data_get($sale, 'taPedido.ltFechaCreacion'),
+                    data_get($sale, 'ltFechaCreacion'),
+                ]),
+            ],
+            'details' => [],
+            'raw' => array_merge($sale, [
+                'taPedidoDetalle' => $details->all(),
+            ]),
+        ];
+    }
+
+    private function extractSaleDetails(array $sale): array
+    {
+        $rawDetails = data_get($sale, 'taPedidoDetalle', data_get($sale, 'toPedidoDetalles', data_get($sale, 'detalles', [])));
+
+        if (! is_array($rawDetails) || $rawDetails === []) {
+            return [];
+        }
+
+        if ($this->isListArray($rawDetails)) {
+            return array_values(array_filter($rawDetails, fn (mixed $item): bool => is_array($item)));
+        }
+
+        return [array_filter($rawDetails, fn (mixed $item): bool => true)];
+    }
+
+    private function resolveSaleStatus(array $sale): string
+    {
+        $status = $this->firstFilledValue([
+            data_get($sale, 'taPago.tcEstado'),
+            data_get($sale, 'taPedido.tcEstado'),
+            data_get($sale, 'taVenta.tcEstado'),
+            data_get($sale, 'tcEstado'),
+        ]);
+
+        if ($status !== '') {
+            return $status;
+        }
+
+        $numericStatus = $this->firstFilledValue([
+            data_get($sale, 'taPago.tnEstado'),
+            data_get($sale, 'taPedido.tnEstado'),
+            data_get($sale, 'taVenta.tnEstado'),
+            data_get($sale, 'tnEstado'),
+        ]);
+
+        if ($numericStatus === '' || ! is_numeric($numericStatus)) {
+            return '';
+        }
+
+        return match ((int) $numericStatus) {
+            2 => 'PAGADO',
+            1 => 'PENDIENTE',
+            default => '',
+        };
+    }
+
+    private function unauthorizedSalesData(Request $request): array
+    {
+        return [
+            'columns' => self::SALES_DEFAULT_COLUMNS,
+            'paginator' => new LengthAwarePaginator([], 0, self::SALES_PER_PAGE, 1, [
+                'path' => $request->url(),
+                'query' => $request->except('page'),
+            ]),
+            'meta' => [
+                'message' => null,
+                'total' => 0,
+                'filtered_total' => 0,
+                'filters' => [
+                    'tnMaquina' => '',
+                    'tnProducto' => '',
+                    'fechaDesde' => '',
+                    'fechaHasta' => '',
+                ],
+                'filter_options' => ['maquinas' => [], 'productos' => []],
+            ],
+            'error' => 'La sesion expiro. Vuelve a iniciar sesion.',
+            'unauthorized' => true,
+        ];
+    }
+
+    private function disabledSalesData(Request $request, ?string $message = null): array
+    {
+        return [
+            'columns' => self::SALES_DEFAULT_COLUMNS,
+            'paginator' => new LengthAwarePaginator([], 0, self::SALES_PER_PAGE, 1, [
+                'path' => $request->url(),
+                'query' => $request->except('page'),
+            ]),
+            'meta' => [
+                'message' => null,
+                'total' => 0,
+                'filtered_total' => 0,
+                'filters' => [
+                    'tnMaquina' => '',
+                    'tnProducto' => '',
+                    'fechaDesde' => '',
+                    'fechaHasta' => '',
+                ],
+                'filter_options' => ['maquinas' => [], 'productos' => []],
+            ],
+            'error' => $message ?? 'Modulo de ventas en migracion. Endpoint legacy deshabilitado temporalmente.',
+            'unauthorized' => false,
+        ];
     }
 
     private function extractMachineItems(array $payload): array
@@ -1074,17 +1658,4 @@ class SectionDataService
         return (bool) config('services.boxipago.endpoints.'.$endpoint, false);
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
 

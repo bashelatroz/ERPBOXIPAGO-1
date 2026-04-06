@@ -15,7 +15,7 @@ class ErpSectionController extends Controller
         'productos' => 'PRODUCTOS',
         'maquinas' => 'MAQUINAS',
         'planograma' => 'PLANOGRAMA',
-        'pedidos' => 'PEDIDOS',
+        'pedidos' => 'VENTAS',
         'usuarios' => 'USUARIOS',
         'alertas' => 'ALERTAS',
     ];
@@ -45,7 +45,11 @@ class ErpSectionController extends Controller
             ? $sectionDataService->getPlanogramData($request)
             : null;
 
-        if ($this->shouldExpireSession($productsData, $machinesData, $planogramData)) {
+        $salesData = $section === 'pedidos'
+            ? $sectionDataService->getSalesData($request)
+            : null;
+
+        if ($this->shouldExpireSession($productsData, $machinesData, $planogramData, $salesData)) {
             return $this->redirectToExpiredSessionLogin($request);
         }
 
@@ -57,6 +61,7 @@ class ErpSectionController extends Controller
             'productsData' => $productsData,
             'machinesData' => $machinesData,
             'planogramData' => $planogramData,
+            'salesData' => $salesData,
         ]);
     }
 

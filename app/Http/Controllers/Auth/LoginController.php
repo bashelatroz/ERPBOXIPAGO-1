@@ -53,11 +53,13 @@ class LoginController extends Controller
                 ->asJson()
                 ->timeout(config('services.boxipago.timeout'))
                 ->post(config('services.boxipago.login_url'), $credentials);
-        } catch (ConnectionException) {
+        } catch (ConnectionException $exception) {
             return back()
                 ->withInput($request->except('tcPassword'))
                 ->withErrors([
-                    'tcCorreo' => 'Error de conexion',
+                    'tcCorreo' => str_contains(strtolower($exception->getMessage()), 'curl error 28')
+                        ? 'El login del backend esta tardando demasiado (timeout).'
+                        : 'Error de conexion',
                 ]);
         }
 

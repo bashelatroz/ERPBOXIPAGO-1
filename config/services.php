@@ -54,20 +54,21 @@ return [
         'base_url' => $boxipagoBaseUrl,
         'api_prefix' => $boxipagoApiPrefix,
         'api_base_url' => $boxipagoApiBaseUrl,
-        'login_url' => (string) env('BOXIPAGO_LOGIN_URL', $boxipagoEndpoint('login')),
-        'machine_url' => (string) env('BOXIPAGO_MACHINE_URL', $boxipagoEndpoint('maquinas')),
-        'product_url' => (string) env('BOXIPAGO_PRODUCT_URL', $boxipagoEndpoint('producto')),
-        'planogram_url' => (string) env('BOXIPAGO_PLANOGRAM_MACHINE_URL', $boxipagoEndpoint('planograma/maquina')),
-        'planogram_index_url' => (string) env('BOXIPAGO_PLANOGRAM_URL', $boxipagoEndpoint('planograma')),
-        'planogram_store_url' => (string) env('BOXIPAGO_PLANOGRAM_STORE_URL', $boxipagoEndpoint('planograma')),
+        'login_url' => $boxipagoEndpoint('login'),
+        'machine_url' => $boxipagoEndpoint('maquinas'),
+        'product_url' => $boxipagoEndpoint('productos'),
+        'sales_url' => $boxipagoEndpoint('ventas'),
+        'planogram_url' => $boxipagoEndpoint('planograma/maquina'),
+        'planogram_index_url' => $boxipagoEndpoint('planograma'),
+        'planogram_store_url' => $boxipagoEndpoint('planograma'),
         'timeout' => (int) env('BOXIPAGO_TIMEOUT', 10),
         'endpoints' => [
             'login' => $toBool('BOXIPAGO_ENDPOINT_LOGIN_ENABLED', true),
             'products' => $toBool('BOXIPAGO_ENDPOINT_PRODUCTS_ENABLED', false),
             'machines' => $toBool('BOXIPAGO_ENDPOINT_MACHINES_ENABLED', false),
             'planograms' => $toBool('BOXIPAGO_ENDPOINT_PLANOGRAMS_ENABLED', false),
+            'sales' => $toBool('BOXIPAGO_ENDPOINT_SALES_ENABLED', false),
         ],
     ],
 
 ];
-

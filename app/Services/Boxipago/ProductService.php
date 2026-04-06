@@ -12,34 +12,28 @@ class ProductService
 {
     private const PRODUCTS_PER_PAGE = 8;
 
-    private const SUMMARY_COLUMNS = [
-        'product_id' => 'ID PRODUCTO',
-        'product_image' => 'IMAGEN',
-        'product_name' => 'NOMBRE',
-        'product_price' => 'PRECIO',
-        'product_detail' => 'DETALLE',
-        'product_unit' => 'UNIDAD',
-        'product_content' => 'CONTENIDO',
-        'product_status' => 'ESTADO',
-    ];
-
-    private const UNIT_LABELS = [
-        1 => 'gr',
-        2 => 'ml',
-        3 => 'lt',
-        4 => 'kg',
-        5 => 'un',
+    private const TABLE_COLUMNS = [
+        'tnProducto' => 'PRODUCTO',
+        'tnEmpresa' => 'EMPRESA',
+        'tcCodigo' => 'CODIGO',
+        'tcImagen' => 'IMAGEN',
+        'tcNombre' => 'NOMBRE',
+        'tnPrecio' => 'PRECIO',
+        'tcDetalle' => 'DETALLE',
+        'tnEstado' => 'ESTADO',
+        'ltFechaCreacion' => 'FECHA CREACION',
     ];
 
     public function getProductsData(array $sessionData, int $page, string $path, array $query = []): array
     {
         if (! $this->isProductsEndpointEnabled()) {
-            return $this->disabledProductsResult($page, $path, $query, 'Modulo de productos en migracion. Endpoint legacy deshabilitado temporalmente.');
+            return $this->disabledProductsResult($page, $path, $query, 'Modulo de productos deshabilitado temporalmente.');
         }
 
         if (! filled((string) config('services.boxipago.product_url'))) {
             return $this->disabledProductsResult($page, $path, $query, 'No se configuro la URL de productos del backend.');
         }
+
         $payload = [];
         $products = collect();
         $error = null;
@@ -52,6 +46,7 @@ class ProductService
         } else {
             try {
                 $response = Http::acceptJson()
+                    ->withHeaders(['Content-Type' => 'application/json'])
                     ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
                     ->timeout(config('services.boxipago.timeout'))
                     ->get(config('services.boxipago.product_url'));
@@ -59,21 +54,17 @@ class ProductService
                 if ($response->successful()) {
                     $payload = $this->normalizePayload($response);
                     $products = $this->extractProductItems($payload)
-                        ->filter(fn (array $product): bool => $this->looksLikeProduct($product))
+                        ->filter(fn (mixed $product): bool => is_array($product))
                         ->map(fn (array $product): array => $this->buildProductViewModel($product))
                         ->values();
 
-                    if ($products->isEmpty() && is_array(data_get($payload, 'laMaquinas')) && data_get($payload, 'laMaquinas') !== []) {
-                        $error = 'La API configurada para productos esta devolviendo maquinas. Necesito el endpoint o la estructura real del listado de productos.';
-                    }
-
                     $totalProducts = (int) data_get(
                         $payload,
-                        'tnTotal',
-                        data_get($payload, 'total', $products->count()),
+                        'values.total',
+                        data_get($payload, 'tnTotal', data_get($payload, 'total', $products->count())),
                     );
                 } elseif ($this->isUnauthorized($response)) {
-                    return $this->unauthorizedProductsResult();
+                    return $this->unauthorizedProductsResult($page, $path, $query);
                 } else {
                     $error = $this->extractResponseMessage(
                         $response,
@@ -91,6 +82,7 @@ class ProductService
 
         $lastPage = max((int) ceil(max($products->count(), 1) / self::PRODUCTS_PER_PAGE), 1);
         $currentPage = min(max($page, 1), $lastPage);
+
         $paginator = new LengthAwarePaginator(
             $products->forPage($currentPage, self::PRODUCTS_PER_PAGE)->values(),
             $products->count(),
@@ -103,12 +95,12 @@ class ProductService
         );
 
         return [
-            'columns' => self::SUMMARY_COLUMNS,
+            'columns' => self::TABLE_COLUMNS,
             'paginator' => $paginator,
             'all_items' => $products->values(),
             'meta' => [
-                'company' => data_get($payload, 'tnEmpresa'),
-                'message' => data_get($payload, 'tcMensaje', data_get($payload, 'message')),
+                'company' => data_get($payload, 'values.productos.0.tnEmpresa', data_get($payload, 'tnEmpresa')),
+                'message' => data_get($payload, 'message', data_get($payload, 'tcMensaje')),
                 'total' => $totalProducts,
             ],
             'error' => $error,
@@ -118,126 +110,62 @@ class ProductService
 
     public function createProduct(array $sessionData, array $payload): array
     {
-        if (! $this->isProductsEndpointEnabled()) {
-            return $this->disabledProductActionResult('Modulo de productos en migracion. Endpoint legacy deshabilitado temporalmente.');
-        }
-
-        if (! filled((string) config('services.boxipago.product_url'))) {
-            return $this->disabledProductActionResult('No se configuro la URL de productos del backend.');
-        }
-        $token = data_get($sessionData, 'token');
-        $tokenType = data_get($sessionData, 'token_type', 'Bearer');
-
-        if (! filled($token)) {
-            return [
-                'success' => false,
-                'message' => 'No hay un token activo para registrar el producto.',
-            ];
-        }
-
-        try {
-            $response = Http::acceptJson()
-                ->asJson()
-                ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
-                ->timeout(config('services.boxipago.timeout'))
-                ->post(config('services.boxipago.product_url'), $payload);
-        } catch (ConnectionException) {
-            return [
-                'success' => false,
-                'message' => 'No se pudo conectar con la API de productos de BOXIPAGO.',
-            ];
-        }
-
-        if (! $response->successful()) {
-            if ($this->isUnauthorized($response)) {
-                return [
-                    'success' => false,
-                    'message' => 'La sesion expiro. Vuelve a iniciar sesion.',
-                    'unauthorized' => true,
-                ];
-            }
-
-            return [
-                'success' => false,
-                'message' => $this->extractResponseMessage(
-                    $response,
-                    'El backend no pudo registrar el producto.',
-                ),
-                'unauthorized' => false,
-            ];
-        }
-
         return [
-            'success' => true,
-            'message' => $this->extractResponseMessage(
-                $response,
-                'Producto enviado correctamente al backend.',
-            ),
+            'success' => false,
+            'message' => 'Registro de productos temporalmente deshabilitado en frontend hasta definir el endpoint oficial de alta.',
             'unauthorized' => false,
         ];
     }
 
     private function buildProductViewModel(array $product): array
     {
-        $unitCode = $this->firstFilledValue([
-            data_get($product, 'Unidad'),
-            data_get($product, 'unidad'),
-            data_get($product, 'tnUnidad'),
-            data_get($product, 'unit'),
-        ]);
-
-        $content = $this->firstFilledValue([
-            data_get($product, 'ContenidoUnidad'),
-            data_get($product, 'contenido_unidad'),
-            data_get($product, 'tnContenidoUnidad'),
-            data_get($product, 'content'),
-        ]);
-
-        $imageUrl = $this->resolveProductImageUrl($product);
-
         return [
             'summary' => [
-                'product_id' => $this->firstFilledValue([
+                'tnProducto' => $this->firstFilledValue([
+                    data_get($product, 'tnProducto'),
                     data_get($product, 'Producto'),
                     data_get($product, 'producto'),
-                    data_get($product, 'tnProducto'),
-                    data_get($product, 'producto_id'),
-                    data_get($product, 'Id'),
-                    data_get($product, 'ID'),
                     data_get($product, 'id'),
-                    data_get($product, 'tnId'),
+                    data_get($product, 'ID'),
                 ]),
-                'product_image' => $imageUrl ?? '',
-                'product_name' => $this->firstFilledValue([
+                'tnEmpresa' => $this->firstFilledValue([
+                    data_get($product, 'tnEmpresa'),
+                    data_get($product, 'empresa'),
+                ]),
+                'tcCodigo' => $this->firstFilledValue([
+                    data_get($product, 'tcCodigo'),
+                    data_get($product, 'codigo'),
+                ]),
+                'tcImagen' => $this->resolveProductImageUrl($product) ?? '',
+                'tcNombre' => $this->firstFilledValue([
+                    data_get($product, 'tcNombre'),
                     data_get($product, 'Nombre'),
                     data_get($product, 'nombre'),
-                    data_get($product, 'tcNombre'),
                 ]),
-                'product_price' => $this->formatPrice($this->firstFilledValue([
+                'tnPrecio' => $this->firstFilledValue([
+                    data_get($product, 'tnPrecio'),
                     data_get($product, 'Precio'),
                     data_get($product, 'precio'),
-                    data_get($product, 'tnPrecio'),
-                ])),
-                'product_detail' => $this->firstFilledValue([
+                ]),
+                'tcDetalle' => $this->firstFilledValue([
+                    data_get($product, 'tcDetalle'),
                     data_get($product, 'Detalle'),
                     data_get($product, 'detalle'),
-                    data_get($product, 'tcDetalle'),
-                    data_get($product, 'Descripcion'),
-                    data_get($product, 'descripcion'),
                 ]),
-                'product_unit' => $this->formatUnit($unitCode),
-                'product_content' => $this->formatContent($content, $unitCode),
-                'product_status' => $this->mapProductStatus(
-                    data_get($product, 'Estado')
-                        ?? data_get($product, 'estado')
-                        ?? data_get($product, 'lbEstado')
-                        ?? data_get($product, 'activo')
-                        ?? data_get($product, 'is_active')
-                ),
+                'tnEstado' => $this->mapProductStatus($this->firstFilledValue([
+                    data_get($product, 'tnEstado'),
+                    data_get($product, 'lbEstado'),
+                    data_get($product, 'Estado'),
+                    data_get($product, 'estado'),
+                ])),
+                'ltFechaCreacion' => $this->firstFilledValue([
+                    data_get($product, 'ltFechaCreacion'),
+                    data_get($product, 'ltFechaCreacion'),
+                ]),
             ],
             'details' => $this->normalizeProductDetails($product),
             'media' => [
-                'image_url' => $imageUrl,
+                'image_url' => $this->resolveProductImageUrl($product),
             ],
         ];
     }
@@ -245,6 +173,7 @@ class ProductService
     private function extractProductItems(array $payload): Collection
     {
         $candidates = [
+            data_get($payload, 'values.productos'),
             data_get($payload, 'laProductos'),
             data_get($payload, 'productos'),
             data_get($payload, 'data.productos'),
@@ -252,7 +181,6 @@ class ProductService
             data_get($payload, 'items'),
             data_get($payload, 'results'),
             data_get($payload, 'data'),
-            data_get($payload, 'laMaquinas'),
             $payload,
         ];
 
@@ -265,51 +193,15 @@ class ProductService
         return collect();
     }
 
-    private function looksLikeProduct(array $product): bool
-    {
-        $knownKeys = [
-            'Producto',
-            'producto',
-            'tcNombre',
-            'Nombre',
-            'tnPrecio',
-            'Precio',
-            'tcDetalle',
-            'Detalle',
-            'tnUnidad',
-            'Unidad',
-            'tnContenidoUnidad',
-            'ContenidoUnidad',
-            'tnPesoUnitarioGramos',
-            'lbEstado',
-            'Imagen',
-            'imagen',
-            'tcImagen',
-        ];
-
-        foreach ($knownKeys as $key) {
-            if (array_key_exists($key, $product)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private function resolveProductImageUrl(array $product): ?string
     {
         $candidate = $this->firstFilledValue([
+            data_get($product, 'tcImagen'),
             data_get($product, 'Imagen'),
             data_get($product, 'imagen'),
-            data_get($product, 'tcImagen'),
-            data_get($product, 'image'),
-            data_get($product, 'Image'),
             data_get($product, 'url_imagen'),
             data_get($product, 'urlImagen'),
-            data_get($product, 'rutaImagen'),
-            data_get($product, 'foto'),
-            data_get($product, 'Foto'),
-            data_get($product, 'data.imagen'),
+            data_get($product, 'image'),
         ]);
 
         if ($candidate === '') {
@@ -321,7 +213,7 @@ class ProductService
         }
 
         $parts = parse_url((string) config('services.boxipago.product_url'));
-        $scheme = $parts['scheme'] ?? 'http';
+        $scheme = $parts['scheme'] ?? 'https';
         $host = $parts['host'] ?? null;
         $port = isset($parts['port']) ? ':'.$parts['port'] : '';
 
@@ -331,114 +223,55 @@ class ProductService
 
         $origin = $scheme.'://'.$host.$port;
 
-        if (str_starts_with($candidate, '/')) {
-            return $origin.$candidate;
-        }
-
-        return $origin.'/'.ltrim($candidate, '/');
+        return str_starts_with($candidate, '/')
+            ? $origin.$candidate
+            : $origin.'/'.ltrim($candidate, '/');
     }
 
     private function normalizeProductDetails(array $product): array
     {
-        $details = [];
-
-        foreach ($product as $key => $value) {
-            $details[] = [
-                'key' => $this->detailLabel((string) $key),
-                'value' => $this->normalizeDetailValue((string) $key, $value, $product),
-            ];
-        }
-
-        return $details;
+        return collect($product)
+            ->map(fn (mixed $value, string $key): array => [
+                'key' => $this->detailLabel($key),
+                'value' => $this->stringifyBackendValue($value),
+            ])
+            ->values()
+            ->all();
     }
 
     private function detailLabel(string $key): string
     {
         return match ($key) {
-            'tcNombre' => 'Nombre',
-            'tnPrecio' => 'Precio',
-            'tcDetalle' => 'Detalle',
-            'tnUnidad' => 'Unidad',
-            'tnContenidoUnidad' => 'Contenido por unidad',
-            'tnPesoUnitarioGramos' => 'Peso unitario en gramos',
-            'lbEstado' => 'Estado',
-            'Imagen', 'imagen', 'tcImagen', 'image', 'Image', 'url_imagen', 'urlImagen', 'rutaImagen', 'foto', 'Foto' => 'Imagen',
-            'created_at' => 'Creado el',
-            'updated_at' => 'Actualizado en',
+            'tnProducto' => 'PRODUCTO',
+            'tnEmpresa' => 'EMPRESA',
+            'tcCodigo' => 'CODIGO',
+            'tcNombre' => 'NOMBRE',
+            'tnPrecio' => 'PRECIO',
+            'tcDetalle' => 'DETALLE',
+            'tnEstado', 'lbEstado' => 'ESTADO',
+            'ltFechaCreacion' => 'FECHA CREACION',
             default => $key,
         };
     }
 
-    private function normalizeDetailValue(string $key, mixed $value, array $product): string
-    {
-        if (in_array($key, ['tnUnidad', 'Unidad', 'unidad'], true)) {
-            return $this->formatUnit($this->stringifyBackendValue($value));
-        }
-
-        if (in_array($key, ['lbEstado', 'Estado', 'estado', 'activo', 'is_active'], true)) {
-            return $this->mapProductStatus($value);
-        }
-
-        if (in_array($key, ['tnPrecio', 'Precio', 'precio'], true)) {
-            return $this->formatPrice($this->stringifyBackendValue($value));
-        }
-
-        if (in_array($key, ['Imagen', 'imagen', 'tcImagen', 'image', 'Image', 'url_imagen', 'urlImagen', 'rutaImagen', 'foto', 'Foto'], true)) {
-            return $this->resolveProductImageUrl($product) ?? $this->stringifyBackendValue($value);
-        }
-
-        return $this->stringifyBackendValue($value);
-    }
-
     private function mapProductStatus(mixed $value): string
     {
-        $normalized = strtolower(trim($this->stringifyBackendValue($value)));
-
-        return match ($normalized) {
-            '1', 'true', 'activo', 'activa', 'active', 'si', 'yes' => 'Activo',
-            '0', 'false', 'inactivo', 'inactive', 'no' => 'Inactivo',
-            default => $normalized === '' ? '' : $this->stringifyBackendValue($value),
+        return match ((string) $value) {
+            '1' => 'Activo',
+            '0' => 'Inactivo',
+            default => $this->stringifyBackendValue($value),
         };
     }
 
-    private function formatUnit(string $unitCode): string
-    {
-        if ($unitCode === '') {
-            return '';
-        }
-
-        if (is_numeric($unitCode)) {
-            return self::UNIT_LABELS[(int) $unitCode] ?? $unitCode;
-        }
-
-        return strtolower($unitCode);
-    }
-
-    private function formatContent(string $content, string $unitCode): string
-    {
-        if ($content === '') {
-            return '';
-        }
-
-        $unit = $this->formatUnit($unitCode);
-
-        return trim($content.' '.$unit);
-    }
-
-    private function formatPrice(string $value): string
-    {
-        if ($value === '' || ! is_numeric($value)) {
-            return $value;
-        }
-
-        return number_format((float) $value, 2, '.', '');
-    }
-
-    private function unauthorizedProductsResult(): array
+    private function unauthorizedProductsResult(int $page, string $path, array $query): array
     {
         return [
-            'columns' => self::SUMMARY_COLUMNS,
-            'paginator' => new LengthAwarePaginator([], 0, self::PRODUCTS_PER_PAGE, 1),
+            'columns' => self::TABLE_COLUMNS,
+            'paginator' => new LengthAwarePaginator([], 0, self::PRODUCTS_PER_PAGE, max($page, 1), [
+                'path' => $path,
+                'query' => $query,
+            ]),
+            'all_items' => collect(),
             'meta' => [
                 'company' => null,
                 'message' => null,
@@ -465,42 +298,21 @@ class ProductService
     {
         $payload = $this->normalizePayload($response);
         $candidates = [
-            data_get($payload, 'tcMensaje'),
             data_get($payload, 'message'),
+            data_get($payload, 'tcMensaje'),
             data_get($payload, 'mensaje'),
             data_get($payload, 'error'),
-            data_get($payload, 'data.message'),
-            data_get($payload, 'errors'),
         ];
 
         foreach ($candidates as $candidate) {
-            $message = $this->firstMessageFromCandidate($candidate);
+            $value = $this->stringifyBackendValue($candidate);
 
-            if ($message !== null) {
-                return $message;
+            if ($value !== '') {
+                return $value;
             }
         }
 
         return $fallback;
-    }
-
-    private function firstMessageFromCandidate(mixed $candidate): ?string
-    {
-        if (is_string($candidate) && trim($candidate) !== '') {
-            return trim($candidate);
-        }
-
-        if (is_array($candidate)) {
-            foreach ($candidate as $value) {
-                $message = $this->firstMessageFromCandidate($value);
-
-                if ($message !== null) {
-                    return $message;
-                }
-            }
-        }
-
-        return null;
     }
 
     private function stringifyBackendValue(mixed $value): string
@@ -537,14 +349,16 @@ class ProductService
 
         return array_keys($value) === range(0, count($value) - 1);
     }
+
     private function isProductsEndpointEnabled(): bool
     {
         return (bool) config('services.boxipago.endpoints.products', false);
     }
+
     private function disabledProductsResult(int $page, string $path, array $query, string $message): array
     {
         return [
-            'columns' => self::SUMMARY_COLUMNS,
+            'columns' => self::TABLE_COLUMNS,
             'paginator' => new LengthAwarePaginator([], 0, self::PRODUCTS_PER_PAGE, max($page, 1), [
                 'path' => $path,
                 'query' => $query,
@@ -556,14 +370,6 @@ class ProductService
                 'total' => 0,
             ],
             'error' => $message,
-            'unauthorized' => false,
-        ];
-    }
-    private function disabledProductActionResult(string $message): array
-    {
-        return [
-            'success' => false,
-            'message' => $message,
             'unauthorized' => false,
         ];
     }
