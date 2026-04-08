@@ -196,6 +196,10 @@ class ProductService
     private function resolveProductImageUrl(array $product): ?string
     {
         $candidate = $this->firstFilledValue([
+            data_get($product, 'tcImagenUrlPrincipal'),
+            data_get($product, 'tcImagenPrincipal'),
+            data_get($product, 'taProducto.tcImagenUrlPrincipal'),
+            data_get($product, 'toProducto.tcImagenUrlPrincipal'),
             data_get($product, 'tcImagen'),
             data_get($product, 'Imagen'),
             data_get($product, 'imagen'),
@@ -328,6 +332,17 @@ class ProductService
         return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
     }
 
+
+    private function firstArrayValue(array $candidates): array
+    {
+        foreach ($candidates as $candidate) {
+            if (is_array($candidate) && $candidate !== []) {
+                return $candidate;
+            }
+        }
+
+        return [];
+    }
     private function firstFilledValue(array $candidates): string
     {
         foreach ($candidates as $candidate) {

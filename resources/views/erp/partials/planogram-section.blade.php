@@ -1,4 +1,4 @@
-﻿<section class="panel planogram-panel-v2">
+<section class="panel planogram-panel-v2">
     <style>
         .planogram-panel-v2 .planogram-stage {
             display: grid;
@@ -18,6 +18,13 @@
 
         .planogram-panel-v2 .planogram-board {
             gap: 12px;
+        }
+
+        .planogram-panel-v2 .planogram-cell-code-meta {
+            font-size: 10px;
+            line-height: 1.2;
+            color: rgba(16, 40, 127, 0.8);
+            font-weight: 700;
         }
 
         .planogram-panel-v2 .planogram-cell {
@@ -89,6 +96,29 @@
             background: rgba(255, 255, 255, 0.2);
         }
 
+        .planogram-panel-v2 .planogram-promo-strip {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+            gap: 8px;
+            margin-top: 8px;
+        }
+
+        .planogram-panel-v2 .planogram-promo-item {
+            border-radius: 10px;
+            overflow: hidden;
+            border: 1px solid rgba(16, 40, 127, 0.16);
+            background: rgba(255, 255, 255, 0.8);
+            min-height: 72px;
+            display: grid;
+            place-items: center;
+        }
+
+        .planogram-panel-v2 .planogram-promo-item img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+
         .planogram-panel-v2 .planogram-products-panel {
             border: 1px solid rgba(16, 40, 127, 0.14);
             border-radius: 16px;
@@ -140,20 +170,10 @@
                                     </option>
                                 @endforeach
                             </select>
-                        </label>
-
-                        <label class="planogram-filter-group">
+                        </label>                        <div class="planogram-filter-group">
                             <span class="planogram-filter-label">PLANOGRAMA</span>
-                            <select class="planogram-filter-select" name="planogram" onchange="this.form.submit()" {{ $planogramOptions->isEmpty() ? 'disabled' : '' }}>
-                                @forelse ($planogramOptions as $planogramOption)
-                                    <option value="{{ data_get($planogramOption, 'identifier') }}" {{ (string) data_get($planogramOption, 'identifier') === (string) $planogramSelectedId ? 'selected' : '' }}>
-                                        {{ data_get($planogramOption, 'title') }}{{ data_get($planogramOption, 'is_active') ? ' | Activo' : '' }}
-                                    </option>
-                                @empty
-                                    <option value="">Sin planogramas disponibles</option>
-                                @endforelse
-                            </select>
-                        </label>
+                            <div class="planogram-filter-select" style="display:flex;align-items:center;">UNICO POR MAQUINA</div>
+                        </div>
                     </div>
 
                     <div class="planogram-toolbar-actions">
@@ -178,16 +198,28 @@
                 @php
                     $layout = data_get($planogram, 'layout', []);
                     $gridColumns = (int) data_get($layout, 'columns', 0);
-                    $planogramBackground = data_get($planogram, 'raw.tcImagenFondo')
-                        ?? data_get($planogram, 'raw.tcFondo')
-                        ?? data_get($planogram, 'raw.tcImagen')
-                        ?? data_get($planogram, 'raw.background_image')
-                        ?? '';
+                    $planogramBackground = data_get($planogram, 'media.background_image')
+                        ?: data_get($planogram, 'raw.tcImagenFondo')
+                        ?: data_get($planogram, 'raw.tcFondo')
+                        ?: data_get($planogram, 'raw.tcImagen')
+                        ?: data_get($planogram, 'raw.background_image')
+                        ?: '';
+                    $planogramPromoImages = collect(data_get($planogram, 'media.promo_images', []));
                 @endphp
 
                 <div class="planogram-meta">
                     <strong>{{ data_get($layout, 'summary', 'Sin tamano definido') }}</strong>
                 </div>
+
+                @if ($planogramPromoImages->isNotEmpty())
+                    <div class="planogram-promo-strip">
+                        @foreach ($planogramPromoImages as $promoImage)
+                            <div class="planogram-promo-item">
+                                <img src="{{ $promoImage }}" alt="Imagen promocional" loading="lazy" draggable="false">
+                            </div>
+                        @endforeach
+                    </div>
+                @endif
 
                 <div class="planogram-workspace planogram-stage">
                     <section class="planogram-board-panel">
@@ -218,6 +250,11 @@
                                             data-stock-quantity="{{ $slotStockQuantity }}"
                                         >
                                             <div class="planogram-cell-code">{{ data_get($slot, 'label') }}</div>
+                                            @if (data_get($slot, 'general_code') || data_get($slot, 'planogram_code'))
+                                                <div class="planogram-cell-code-meta">
+                                                    G: {{ data_get($slot, 'general_code', '-') }} | P: {{ data_get($slot, 'planogram_code', '-') }}
+                                                </div>
+                                            @endif
 
                                             <div class="planogram-slot-layers">
                                                 <div class="planogram-slot-bg"></div>
@@ -229,13 +266,14 @@
                                                     @endif
                                                 </div>
                                                 <div class="planogram-slot-overlay">
-                                                    <span>{{ $slotProductName ?: 'Celda libre' }}</span>
+                                                    <span class="planogram-cell-name">{{ $slotProductName ?: 'Celda libre' }}</span>
                                                     <span class="planogram-stock-pill">Stock <span data-stock-value>{{ $slotStockQuantity }}</span></span>
                                                 </div>
                                             </div>
 
                                             <div class="planogram-cell-copy">
                                                 <div class="planogram-cell-price">{{ $slotProductPrice }}</div>
+                                                <div class="planogram-cell-stock">Stock <span data-stock-value>{{ $slotStockQuantity }}</span></div>
                                                 <button class="planogram-cell-stock-button" type="button" data-stock-manage>STOCK</button>
                                             </div>
                                         </div>

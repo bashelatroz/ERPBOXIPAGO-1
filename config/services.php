@@ -58,7 +58,7 @@ return [
         'machine_url' => $boxipagoEndpoint('maquinas'),
         'product_url' => $boxipagoEndpoint('productos'),
         'sales_url' => $boxipagoEndpoint('ventas'),
-        'planogram_url' => $boxipagoEndpoint('planograma/maquina'),
+        'planogram_url' => $boxipagoEndpoint('maquinas'),
         'planogram_index_url' => $boxipagoEndpoint('planograma'),
         'planogram_store_url' => $boxipagoEndpoint('planograma'),
         'timeout' => (int) env('BOXIPAGO_TIMEOUT', 10),

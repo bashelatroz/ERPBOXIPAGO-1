@@ -25,6 +25,7 @@ class SectionDataService
     ];
 
     private const SALES_PER_PAGE = 10;
+    private const SALES_PER_PAGE_OPTIONS = [10, 20, 50, 100];
 
     private const SALES_DEFAULT_COLUMNS = [
         'tnPedido' => 'PEDIDO',
@@ -140,6 +141,8 @@ class SectionDataService
         $selectedProduct = trim((string) $request->query('tnProducto', ''));
         $selectedDateFrom = trim((string) $request->query('fechaDesde', ''));
         $selectedDateTo = trim((string) $request->query('fechaHasta', ''));
+        $requestedPerPage = max($request->integer('perPage', self::SALES_PER_PAGE), 1);
+        $salesPerPage = in_array($requestedPerPage, self::SALES_PER_PAGE_OPTIONS, true) ? $requestedPerPage : self::SALES_PER_PAGE;
 
         $buildSalesResult = function (array $rawRows, array $payloadSource, ?string $errorMessage, bool $skipApiHydration) use (
             $request,
@@ -149,6 +152,7 @@ class SectionDataService
             $selectedProduct,
             $selectedDateFrom,
             $selectedDateTo,
+            $salesPerPage,
         ): array {
             $rows = collect($rawRows)
                 ->filter(fn (mixed $sale): bool => is_array($sale))
@@ -191,10 +195,10 @@ class SectionDataService
             })->values();
 
             $totalRows = $expandedRows->count();
-            $lastPage = max((int) ceil(max($totalRows, 1) / self::SALES_PER_PAGE), 1);
+            $lastPage = max((int) ceil(max($totalRows, 1) / $salesPerPage), 1);
             $currentPage = min(max($request->integer('page', 1), 1), $lastPage);
 
-            $pageSales = $expandedRows->forPage($currentPage, self::SALES_PER_PAGE)->values();
+            $pageSales = $expandedRows->forPage($currentPage, $salesPerPage)->values();
             $machineNamesById = $this->resolveSalesMachineNames($filtered->all());
 
             if (! $skipApiHydration && filled($token)) {
@@ -217,7 +221,7 @@ class SectionDataService
                 'paginator' => new LengthAwarePaginator(
                     $sales,
                     $totalRows,
-                    self::SALES_PER_PAGE,
+                    $salesPerPage,
                     $currentPage,
                     ['path' => $request->url(), 'query' => $request->except('page')],
                 ),
@@ -230,7 +234,9 @@ class SectionDataService
                         'tnProducto' => $selectedProduct,
                         'fechaDesde' => $selectedDateFrom,
                         'fechaHasta' => $selectedDateTo,
+                        'perPage' => (string) $salesPerPage,
                     ],
+                    'per_page_options' => array_map('strval', self::SALES_PER_PAGE_OPTIONS),
                     'filter_options' => $filterOptions,
                 ],
                 'error' => $errorMessage,
@@ -293,7 +299,7 @@ class SectionDataService
 
         return [
             'columns' => self::SALES_DEFAULT_COLUMNS,
-            'paginator' => new LengthAwarePaginator([], 0, self::SALES_PER_PAGE, 1, [
+            'paginator' => new LengthAwarePaginator([], 0, $salesPerPage, 1, [
                 'path' => $request->url(),
                 'query' => $request->except('page'),
             ]),
@@ -306,31 +312,35 @@ class SectionDataService
                     'tnProducto' => $selectedProduct,
                     'fechaDesde' => $selectedDateFrom,
                     'fechaHasta' => $selectedDateTo,
+                        'perPage' => (string) $salesPerPage,
                 ],
+                'per_page_options' => array_map('strval', self::SALES_PER_PAGE_OPTIONS),
                 'filter_options' => ['maquinas' => [], 'productos' => []],
             ],
             'error' => $error,
             'unauthorized' => false,
         ];
     }
-    public function getPlanogramData(Request $request): array
+        public function getPlanogramData(Request $request): array
     {
         if (! $this->isEndpointEnabled('planograms')) {
             return $this->disabledPlanogramData($request);
         }
 
-        if (! filled((string) config('services.boxipago.planogram_url')) || ! filled((string) config('services.boxipago.planogram_index_url'))) {
-            return $this->disabledPlanogramData($request, 'No se configuraron las URLs de planograma del backend.');
+        if (! filled((string) config('services.boxipago.planogram_url'))) {
+            return $this->disabledPlanogramData($request, 'No se configuro la URL de planograma del backend.');
         }
+
         $payload = [];
-        $planograms = collect();
         $error = null;
+        $planograms = collect();
         $sessionData = $request->session()->get('boxipago', []);
         $token = data_get($sessionData, 'token');
         $tokenType = data_get($sessionData, 'token_type', 'Bearer');
 
         if (! filled($token)) {
             return [
+                'tnMaquina' => max($request->integer('machine', 1), 1),
                 'machine_id' => max($request->integer('machine', 1), 1),
                 'selected_planogram_id' => '',
                 'items' => collect(),
@@ -352,15 +362,18 @@ class SectionDataService
 
         try {
             $response = Http::acceptJson()
+                ->withHeaders(['Content-Type' => 'application/json'])
                 ->withToken($token, filled($tokenType) ? $tokenType : 'Bearer')
                 ->timeout(config('services.boxipago.timeout'))
-                ->get(rtrim((string) config('services.boxipago.planogram_url'), '/').'/'.$selectedMachineId);
+                ->get(rtrim((string) config('services.boxipago.planogram_url'), '/').'/'.$selectedMachineId.'/planograma');
 
             if ($response->successful()) {
                 $payload = $response->json();
                 $payload = is_array($payload) ? $payload : [];
+
                 $planograms = $this->extractPlanogramItems($payload)
                     ->map(fn (array $planogram): array => $this->buildPlanogramViewModel($planogram, $selectedMachineId))
+                    ->filter(fn (array $planogram): bool => (string) data_get($planogram, 'machine_id') === '' || (string) data_get($planogram, 'machine_id') === (string) $selectedMachineId)
                     ->values();
             } elseif ($this->responseRequiresReauthentication($response)) {
                 return $this->unauthorizedPlanogramData($request, $selectedMachineId);
@@ -371,57 +384,32 @@ class SectionDataService
             $error = 'No se pudo conectar con la API de planograma de BOXIPAGO.';
         }
 
-        [$planogramOptions, $planogramListError, $planogramUnauthorized] = $this->fetchPlanogramOptions($token, $tokenType, $selectedMachineId, $planograms);
+        $selectedPlanogram = $planograms->first();
+        $selectedPlanogramId = is_array($selectedPlanogram)
+            ? (string) data_get($selectedPlanogram, 'identifier', '')
+            : '';
 
-        if ($planogramUnauthorized) {
-            return $this->unauthorizedPlanogramData($request, $selectedMachineId);
+        if (is_array($selectedPlanogram)) {
+            $planograms = collect([$selectedPlanogram]);
+        } else {
+            $planograms = collect();
         }
 
-        $selectedPlanogramId = $this->resolveSelectedPlanogramId($request, $planogramOptions, $planograms);
-
-        if ($selectedPlanogramId !== '') {
-            $selectedPlanogram = $planogramOptions->first(
-                fn (array $planogram): bool => (string) data_get($planogram, 'identifier') === $selectedPlanogramId,
-            );
-
-            if (! is_array($selectedPlanogram)) {
-                $selectedPlanogram = $planograms->first(
-                    fn (array $planogram): bool => (string) data_get($planogram, 'identifier') === $selectedPlanogramId,
-                );
-            }
-
-            if (is_array($selectedPlanogram)) {
-                [$cellsWithProduct, $cellsError, $cellsUnauthorized] = $this->fetchPlanogramCellsProductData($token, $tokenType, $selectedPlanogramId);
-
-                if ($cellsUnauthorized) {
-                    return $this->unauthorizedPlanogramData($request, $selectedMachineId);
-                }
-
-                if ($cellsError !== null && $error === null) {
-                    $error = $cellsError;
-                }
-
-                $selectedPlanogram = $this->mergeCellsWithProductInPlanogram($selectedPlanogram, $cellsWithProduct);
-                $planograms = collect([$selectedPlanogram]);
-                $planogramOptions = $planogramOptions->map(function (array $option) use ($selectedPlanogramId, $selectedPlanogram): array {
-                    if ((string) data_get($option, 'identifier') === (string) $selectedPlanogramId) {
-                        return $selectedPlanogram;
-                    }
-
-                    return $option;
-                })->values();
-            }
-        }
+        $planogramOptions = is_array($selectedPlanogram)
+            ? collect([[
+                'identifier' => $selectedPlanogramId,
+                'title' => (string) data_get($selectedPlanogram, 'title', 'Planograma'),
+                'is_active' => (bool) data_get($selectedPlanogram, 'is_active', true),
+                'machine_id' => (string) data_get($selectedPlanogram, 'machine_id', $selectedMachineId),
+            ]])
+            : collect();
 
         if ($error === null && $machineError !== null) {
             $error = $machineError;
         }
 
-        if ($error === null && $planogramListError !== null) {
-            $error = $planogramListError;
-        }
-
         return [
+            'tnMaquina' => $selectedMachineId,
             'machine_id' => $selectedMachineId,
             'selected_planogram_id' => $selectedPlanogramId,
             'items' => $planograms,
@@ -436,7 +424,6 @@ class SectionDataService
             'unauthorized' => false,
         ];
     }
-
     private function fetchMachineOptions(string $token, string $tokenType): array
     {
         try {
@@ -461,25 +448,30 @@ class SectionDataService
             $machineOptions = collect($rawMachines)
                 ->filter(fn (mixed $machine): bool => is_array($machine))
                 ->map(function (array $machine): array {
-                    $machineId = $this->stringifyBackendValue(data_get($machine, 'Maquina'));
+                    $machineId = $this->firstFilledValue([
+                        data_get($machine, 'tnMaquina'),
+                        data_get($machine, 'Maquina'),
+                        data_get($machine, 'id'),
+                    ]);
                     $name = $this->firstFilledValue([
+                        data_get($machine, 'tcCodigo'),
                         data_get($machine, 'Nombre'),
                         data_get($machine, 'tcNombre'),
                         data_get($machine, 'nombre'),
                     ]);
 
                     return [
-                        'id' => $machineId,
+                        'tnMaquina' => $machineId,
                         'label' => $name !== '' ? $name : 'Maquina '.$machineId,
-                        'type_id' => $this->firstPositiveInteger([
+                        'tnTipoMaquina' => $this->firstPositiveInteger([
                             data_get($machine, 'tnTipoMaquina'),
                             data_get($machine, 'TipoMaquina'),
                             data_get($machine, 'tipo_maquina'),
                         ]),
                     ];
                 })
-                ->filter(fn (array $machine): bool => $machine['id'] !== '')
-                ->unique('id')
+                ->filter(fn (array $machine): bool => $machine['tnMaquina'] !== '')
+                ->unique('tnMaquina')
                 ->sortBy('label', SORT_NATURAL | SORT_FLAG_CASE)
                 ->values();
 
@@ -488,7 +480,6 @@ class SectionDataService
             return [collect(), 'No se pudo conectar con la API de maquinas para filtrar el planograma.', false];
         }
     }
-
     private function fetchPlanogramOptions(string $token, string $tokenType, int $machineId, Collection $fallbackPlanograms): array
     {
         try {
@@ -682,6 +673,7 @@ class SectionDataService
                     'stock_quantity' => max((int) data_get($cell, 'toInventario.tnCantidad', 0), 0),
                     'product_image' => $this->firstFilledValue([
                         data_get($cell, 'tcImagenProducto'),
+                    data_get($cell, 'taProducto.tcImagenUrlPrincipal'),
                         data_get($cell, 'ImagenProducto'),
                         data_get($cell, 'tcProductoImagen'),
                         data_get($cell, 'ProductoImagen'),
@@ -713,17 +705,16 @@ class SectionDataService
     {
         $requestedMachineId = $request->integer('machine', 0);
 
-        if ($requestedMachineId > 0 && $machineOptions->contains(fn (array $machine): bool => (int) $machine['id'] === $requestedMachineId)) {
+        if ($requestedMachineId > 0 && $machineOptions->contains(fn (array $machine): bool => (int) ($machine['tnMaquina'] ?? $machine['id'] ?? 0) === $requestedMachineId)) {
             return $requestedMachineId;
         }
 
         if ($machineOptions->isNotEmpty()) {
-            return (int) $machineOptions->first()['id'];
+            return (int) ($machineOptions->first()['tnMaquina'] ?? $machineOptions->first()['id'] ?? 1);
         }
 
         return max($request->integer('machine', 1), 1);
     }
-
     private function resolveSelectedPlanogramId(Request $request, Collection $planogramOptions, Collection $fallbackPlanograms): string
     {
         $requestedPlanogramId = $this->stringifyBackendValue($request->query('planogram'));
@@ -774,7 +765,6 @@ class SectionDataService
 
         return [];
     }
-
     private function buildSalesFilterOptions(array $sales): array
     {
         $machineOptions = collect($sales)
@@ -823,11 +813,14 @@ class SectionDataService
     {
         return $this->firstFilledValue([
             data_get($sale, 'taPedido.tnMaquina'),
+            data_get($sale, 'taMaquina.tnMaquina'),
+            data_get($sale, 'taMaquina.Maquina'),
             data_get($sale, 'tnMaquina'),
             data_get($sale, 'maquina.tnMaquina'),
+            data_get($sale, 'taPedido.Maquina'),
+            data_get($sale, 'Maquina'),
         ]);
     }
-
     private function saleMatchesProductFilter(array $sale, string $selectedProduct): bool
     {
         if ($selectedProduct === '') {
@@ -898,6 +891,12 @@ class SectionDataService
 
             $machineName = $this->firstFilledValue([
                 data_get($sale, 'taPedido.tcCodigoMaquina'),
+                data_get($sale, 'taPedido.tcMaquina'),
+                data_get($sale, 'taMaquina.tcCodigo'),
+                data_get($sale, 'taMaquina.tcNombre'),
+                data_get($sale, 'taMaquina.Nombre'),
+                data_get($sale, 'taPedido.toMaquina.tcCodigo'),
+                data_get($sale, 'taPedido.toMaquina.tcNombre'),
                 data_get($sale, 'tcCodigoMaquina'),
                 data_get($sale, 'tcMaquina'),
             ]);
@@ -909,7 +908,6 @@ class SectionDataService
 
         return $machineNamesById;
     }
-
 
     private function hydrateSalesMachineNamesFromApi(
         array $rawSales,
@@ -990,15 +988,34 @@ class SectionDataService
         $machineName = $this->firstFilledValue([
             data_get($machineNamesById, $machineId),
             data_get($sale, 'taPedido.tcCodigoMaquina'),
+            data_get($sale, 'taPedido.tcMaquina'),
+            data_get($sale, 'taMaquina.tcCodigo'),
+            data_get($sale, 'taMaquina.tcNombre'),
+            data_get($sale, 'taMaquina.Nombre'),
+            data_get($sale, 'taPedido.toMaquina.tcCodigo'),
+            data_get($sale, 'taPedido.toMaquina.tcNombre'),
             data_get($sale, 'tcCodigoMaquina'),
             data_get($sale, 'tcMaquina'),
         ]);
+
+        if ($machineName === '') {
+            Log::notice('ERP venta sin nombre de maquina', [
+                'tnPedido' => $this->firstFilledValue([data_get($sale, 'taPedido.tnPedido'), data_get($sale, 'tnPedido')]),
+                'tnVenta' => $this->firstFilledValue([data_get($sale, 'taVenta.tnVenta'), data_get($sale, 'tnVenta')]),
+                'tnMaquina' => $machineId,
+                'taPedido' => data_get($sale, 'taPedido'),
+                'top_keys' => array_keys($sale),
+            ]);
+        }
 
         return [
             'summary' => [
                 'tnPedido' => $this->firstFilledValue([data_get($sale, 'taPedido.tnPedido'), data_get($sale, 'tnPedido')]),
                 'tnVenta' => $this->firstFilledValue([data_get($sale, 'taVenta.tnVenta'), data_get($sale, 'tnVenta')]),
-                'tcMaquina' => $machineName,
+                'tcMaquina' => $this->firstFilledValue([
+                    $machineName,
+                    $machineId,
+                ]),
                 'tcProducto' => $this->firstFilledValue([
                     data_get($detail, 'tcProducto'),
                     data_get($detail, 'tcNombreProducto'),
@@ -1030,7 +1047,6 @@ class SectionDataService
             ]),
         ];
     }
-
     private function extractSaleDetails(array $sale): array
     {
         $rawDetails = data_get($sale, 'taPedidoDetalle', data_get($sale, 'toPedidoDetalles', data_get($sale, 'detalles', [])));
@@ -1081,7 +1097,7 @@ class SectionDataService
     {
         return [
             'columns' => self::SALES_DEFAULT_COLUMNS,
-            'paginator' => new LengthAwarePaginator([], 0, self::SALES_PER_PAGE, 1, [
+            'paginator' => new LengthAwarePaginator([], 0, $salesPerPage, 1, [
                 'path' => $request->url(),
                 'query' => $request->except('page'),
             ]),
@@ -1095,6 +1111,7 @@ class SectionDataService
                     'fechaDesde' => '',
                     'fechaHasta' => '',
                 ],
+                'per_page_options' => array_map('strval', self::SALES_PER_PAGE_OPTIONS),
                 'filter_options' => ['maquinas' => [], 'productos' => []],
             ],
             'error' => 'La sesion expiro. Vuelve a iniciar sesion.',
@@ -1106,7 +1123,7 @@ class SectionDataService
     {
         return [
             'columns' => self::SALES_DEFAULT_COLUMNS,
-            'paginator' => new LengthAwarePaginator([], 0, self::SALES_PER_PAGE, 1, [
+            'paginator' => new LengthAwarePaginator([], 0, $salesPerPage, 1, [
                 'path' => $request->url(),
                 'query' => $request->except('page'),
             ]),
@@ -1120,6 +1137,7 @@ class SectionDataService
                     'fechaDesde' => '',
                     'fechaHasta' => '',
                 ],
+                'per_page_options' => array_map('strval', self::SALES_PER_PAGE_OPTIONS),
                 'filter_options' => ['maquinas' => [], 'productos' => []],
             ],
             'error' => $message ?? 'Modulo de ventas en migracion. Endpoint legacy deshabilitado temporalmente.',
@@ -1171,13 +1189,28 @@ class SectionDataService
     }
     private function extractPlanogramItems(array $payload): Collection
     {
-        $planogram = data_get($payload, 'toPlanograma');
+        $planogram = data_get($payload, 'toPlanograma')
+            ?? data_get($payload, 'values.toPlanograma')
+            ?? data_get($payload, 'values.planograma')
+            ?? null;
 
         if (is_array($planogram) && $planogram !== []) {
-            $planogram['laCeldas'] = is_array(data_get($payload, 'laCeldas')) ? data_get($payload, 'laCeldas') : [];
-            $planogram['tnTotalCeldas'] = data_get($payload, 'tnTotalCeldas');
-            $planogram['tnMaquina'] = data_get($payload, 'tnMaquina');
-            $planogram['tcMensaje'] = data_get($payload, 'tcMensaje');
+            $resolvedCells = $this->firstArrayValue([
+                data_get($payload, 'laCeldas'),
+                data_get($payload, 'celdas'),
+                data_get($payload, 'values.laCeldas'),
+                data_get($payload, 'values.celdas'),
+                data_get($payload, 'values.laCeldasProducto'),
+            ]);
+
+            $planogram['laCeldas'] = $resolvedCells;
+            $planogram['tnTotalCeldas'] = data_get($payload, 'tnTotalCeldas', data_get($payload, 'values.tnTotalCeldas')); 
+            $planogram['tnMaquina'] = $this->firstFilledValue([
+                data_get($planogram, 'tnMaquina'),
+                data_get($payload, 'tnMaquina'),
+                data_get($payload, 'values.tnMaquina'),
+            ]);
+            $planogram['tcMensaje'] = data_get($payload, 'tcMensaje', data_get($payload, 'message'));
 
             return collect([$planogram]);
         }
@@ -1238,6 +1271,7 @@ class SectionDataService
 
         $machine = $this->firstFilledValue([
             data_get($planogram, 'tnMaquina'),
+            data_get($planogram, 'taMaquina.tnMaquina'),
             data_get($planogram, 'Maquina'),
             data_get($planogram, 'maquina'),
             data_get($planogram, 'machine_id'),
@@ -1259,58 +1293,302 @@ class SectionDataService
                     ?? data_get($planogram, 'active')
             ),
             'layout' => $this->buildPlanogramLayout($planogram, $name !== '' ? $name : $version, $identifier),
+            'media' => $this->buildPlanogramMedia($planogram),
             'raw' => $planogram,
         ];
     }
 
+
+    private function buildPlanogramMedia(array $planogram): array
+    {
+        $background = $this->firstFilledValue([
+            data_get($planogram, 'tcImagenFondo'),
+            data_get($planogram, 'tcFondo'),
+            data_get($planogram, 'background_image'),
+            data_get($planogram, 'toPlanograma.tcImagenFondo'),
+        ]);
+
+        $promoImages = $this->extractPlanogramPromoImages($planogram);
+
+        return [
+            'background_image' => $background,
+            'promo_images' => $promoImages,
+        ];
+    }
+
+    private function extractPlanogramPromoImages(array $planogram): array
+    {
+        $candidates = [
+            data_get($planogram, 'laImagenesPromocionales'),
+            data_get($planogram, 'taImagenesPromocionales'),
+            data_get($planogram, 'imagenesPromocionales'),
+            data_get($planogram, 'promo_images'),
+            data_get($planogram, 'media.promo_images'),
+        ];
+
+        $images = collect();
+
+        foreach ($candidates as $candidate) {
+            if (is_array($candidate)) {
+                if ($this->isListArray($candidate)) {
+                    foreach ($candidate as $item) {
+                        if (is_string($item) && trim($item) !== '') {
+                            $images->push(trim($item));
+                            continue;
+                        }
+
+                        if (is_array($item)) {
+                            $url = $this->firstFilledValue([
+                                data_get($item, 'tcImagen'),
+                                data_get($item, 'tcUrl'),
+                                data_get($item, 'url'),
+                                data_get($item, 'imagen'),
+                            ]);
+
+                            if ($url !== '') {
+                                $images->push($url);
+                            }
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            if (is_string($candidate) && trim($candidate) !== '') {
+                $parts = array_filter(array_map('trim', explode(',', $candidate)));
+                foreach ($parts as $part) {
+                    $images->push($part);
+                }
+            }
+        }
+
+        return $images
+            ->filter(fn (mixed $url): bool => is_string($url) && trim((string) $url) !== '')
+            ->unique()
+            ->values()
+            ->all();
+    }
     private function buildPlanogramLayout(array $planogram, string $name, string $identifier): array
     {
         [$columns, $rows] = $this->resolvePlanogramDimensions($planogram, $name, $identifier);
         $rowsIndex = range(1, $rows);
         $columnsIndex = range(1, $columns);
-        $cells = collect(is_array(data_get($planogram, 'laCeldas')) ? data_get($planogram, 'laCeldas') : [])
+
+        $cells = collect($this->extractPlanogramCells($planogram))
             ->filter(fn (mixed $cell): bool => is_array($cell))
-            ->keyBy(fn (array $cell): string => $this->firstFilledValue([
-                data_get($cell, 'tcEtiquetaLogica'),
-                data_get($cell, 'tcEtiquetaLogica'),
-                data_get($cell, 'tcCodigoComercial'),
-            ]));
+            ->values();
+
+        $cellsByPosition = $cells->keyBy(fn (array $cell): string => (string) ($this->firstPositiveInteger([
+            data_get($cell, 'tnFilaLogica'),
+            data_get($cell, 'tnFila'),
+            data_get($cell, 'Fila'),
+            data_get($cell, 'row'),
+        ]) ?? 0).'-'.(string) ($this->firstPositiveInteger([
+            data_get($cell, 'tnColumnaLogica'),
+            data_get($cell, 'tnColumna'),
+            data_get($cell, 'Columna'),
+            data_get($cell, 'column'),
+        ]) ?? 0));
 
         return [
             'rows' => $rows,
             'columns' => $columns,
-            'slots' => collect($rowsIndex)->flatMap(fn (int $row): array => collect($columnsIndex)->map(function (int $column) use ($row, $cells): array {
-                $label = $this->formatPlanogramSlotLabel($row, $column);
-                $cell = $cells->get($label, []);
+            'slots' => collect($rowsIndex)->flatMap(fn (int $row): array => collect($columnsIndex)->map(function (int $column) use ($row, $columns, $cells, $cellsByPosition): array {
+                $positionKey = $row.'-'.$column;
+                $cell = $cellsByPosition->get($positionKey, []);
+
+                if (! is_array($cell) || $cell === []) {
+                    $linearIndex = (($row - 1) * max($columns, 1)) + ($column - 1);
+                    $cell = is_array($cells->get($linearIndex)) ? $cells->get($linearIndex) : [];
+                }
+
+                $generalCode = $this->firstFilledValue([
+                    data_get($cell, 'tcCodigoCelda'),
+                    data_get($cell, 'tcCodigo'),
+                    data_get($cell, 'tnCelda'),
+                    data_get($cell, 'tcCodigoFisico'),
+                    data_get($cell, 'CodigoFisico'),
+                ]);
+
+                $planogramCode = $this->firstFilledValue([
+                    data_get($cell, 'tcCodigo'),
+                    data_get($cell, 'tcCodigoComercial'),
+                    data_get($cell, 'tcEtiquetaLogica'),
+                    data_get($cell, 'tcCodigoPlanograma'),
+                    data_get($cell, 'CodigoComercial'),
+                ]);
+
+                $displayCode = $this->firstFilledValue([
+                    $planogramCode,
+                    $generalCode,
+                    data_get($cell, 'tnPlanogramaCelda'),
+                ]);
+
+                $productId = $this->firstFilledValue([
+                    data_get($cell, 'tnProducto'),
+                    data_get($cell, 'taProducto.tnProducto'),
+                    data_get($cell, 'toProducto.tnProducto'),
+                    data_get($cell, 'toInventario.tnProducto'),
+                    data_get($cell, 'toInventario.toProducto.tnProducto'),
+                    data_get($cell, 'producto.tnProducto'),
+                    data_get($cell, 'Producto'),
+                ]);
+
+                $productName = $this->firstFilledValue([
+                    data_get($cell, 'tcProducto'),
+                    data_get($cell, 'tcNombreProducto'),
+                    data_get($cell, 'taProducto.tcNombre'),
+                    data_get($cell, 'toProducto.tcNombre'),
+                    data_get($cell, 'toInventario.tcProductoNombre'),
+                    data_get($cell, 'toInventario.toProducto.tcNombre'),
+                    data_get($cell, 'producto.tcNombre'),
+                    data_get($cell, 'NombreProducto'),
+                ]);
+
+                $productPrice = $this->firstFilledValue([
+                    data_get($cell, 'tnPrecioProducto'),
+                    data_get($cell, 'tnPrecioUnitario'),
+                    data_get($cell, 'taProducto.tnPrecio'),
+                    data_get($cell, 'toProducto.tnPrecio'),
+                    data_get($cell, 'toInventario.tnProductoPrecio'),
+                    data_get($cell, 'toInventario.toProducto.tnPrecio'),
+                    data_get($cell, 'producto.tnPrecio'),
+                    data_get($cell, 'tnPrecio'),
+                ]);
+
+                $productImage = $this->firstFilledValue([
+                    data_get($cell, 'tcImagenProducto'),
+                    data_get($cell, 'taProducto.tcImagenUrlPrincipal'),
+                    data_get($cell, 'taProducto.tcImagen'),
+                    data_get($cell, 'toProducto.tcImagen'),
+                    data_get($cell, 'toInventario.tcImagenProducto'),
+                    data_get($cell, 'toInventario.toProducto.tcImagen'),
+                    data_get($cell, 'producto.tcImagen'),
+                    data_get($cell, 'tcImagen'),
+                ]);
+
+                $stockQuantity = max((int) $this->firstFilledValue([
+                    data_get($cell, 'tnStock'),
+                    data_get($cell, 'tnStockActual'),
+                    data_get($cell, 'tnCantidadStock'),
+                    data_get($cell, 'taInventario.tnCantidad'),
+                    data_get($cell, 'toInventario.tnCantidad'),
+                    data_get($cell, 'tnCantidad'),
+                    0,
+                ]), 0);
 
                 return [
                     'row' => $row,
                     'column' => $column,
-                    'label' => $label,
-                    'cell_id' => data_get($cell, 'tnPlanogramaCelda'),
-                    'enabled' => $this->isTruthyPlanogramValue(data_get($cell, 'lbEstado')),
+                    'label' => $displayCode !== '' ? $displayCode : ($row.'-'.$column),
+                    'cell_id' => $this->firstFilledValue([
+                        data_get($cell, 'tnPlanogramaCelda'),
+                        data_get($cell, 'PlanogramaCelda'),
+                        data_get($cell, 'planograma_celda'),
+                    ]),
+                    'enabled' => $this->isTruthyPlanogramValue(
+                        data_get($cell, 'tnEsActiva') ?? data_get($cell, 'lbEstado')
+                    ),
                     'capacity_grams' => data_get($cell, 'tnCapacidadMaxGramos') ?? data_get($cell, 'tnCapacidad') ?? 0,
-                    'physical_code' => $this->firstFilledValue([data_get($cell, 'tcCodigoFisico'), data_get($cell, 'CodigoFisico')]),
-                    'commercial_code' => $this->firstFilledValue([data_get($cell, 'tcEtiquetaLogica'),
-                        data_get($cell, 'tcCodigoComercial'), data_get($cell, 'tcEtiquetaLogica'), $label]),
-                    'product_id' => $this->firstFilledValue([data_get($cell, 'tnProducto'), data_get($cell, 'Producto'), data_get($cell, 'producto')]),
+                    'physical_code' => $generalCode,
+                    'commercial_code' => $planogramCode,
+                    'general_code' => (string) $this->firstFilledValue([
+                        data_get($cell, 'tnCelda'),
+                        $generalCode,
+                    ]),
+                    'planogram_code' => $planogramCode,
+                    'product_id' => $productId,
+                    'product_name' => $productName,
+                    'product_price' => $productPrice,
+                    'product_image' => $productImage,
+                    'stock_quantity' => $stockQuantity,
+                    'tnProducto' => $productId,
+                    'tcNombre' => $productName,
+                    'tnPrecio' => $productPrice,
+                    'tcImagen' => $productImage,
                 ];
             })->all())->all(),
             'summary' => sprintf('%d filas x %d columnas', $rows, $columns),
         ];
     }
+    private function extractPlanogramCells(array $planogram): array
+    {
+        $candidates = [
+            data_get($planogram, 'laCeldas'),
+            data_get($planogram, 'taCeldas'),
+            data_get($planogram, 'celdas'),
+            data_get($planogram, 'cells'),
+            data_get($planogram, 'toCeldas'),
+            data_get($planogram, 'values.laCeldas'),
+            data_get($planogram, 'laCeldasProducto'),
+            data_get($planogram, 'values.laCeldasProducto'),
+            data_get($planogram, 'taPlanogramaCeldas'),
+            data_get($planogram, 'values.taPlanogramaCeldas'),
+            data_get($planogram, 'values.celdas'),
+        ];
 
+        foreach ($candidates as $candidate) {
+            if (is_array($candidate) && $this->isListArray($candidate)) {
+                return array_values(array_filter($candidate, fn (mixed $item): bool => is_array($item)));
+            }
+        }
+
+        return [];
+    }
     private function resolvePlanogramDimensions(array $planogram, string $name, string $identifier): array
     {
         $columns = $this->firstPositiveInteger([
             data_get($planogram, 'tnColumnas'), data_get($planogram, 'Columnas'), data_get($planogram, 'columnas'),
             data_get($planogram, 'Cols'), data_get($planogram, 'cols'), data_get($planogram, 'tnCols'),
+            data_get($planogram, 'toPlanograma.tnColumnas'), data_get($planogram, 'toPlanograma.Columnas'),
+            data_get($planogram, 'layout.columnas'), data_get($planogram, 'layout.columns'),
         ]);
 
         $rows = $this->firstPositiveInteger([
             data_get($planogram, 'tnFilas'), data_get($planogram, 'Filas'), data_get($planogram, 'filas'),
             data_get($planogram, 'Rows'), data_get($planogram, 'rows'), data_get($planogram, 'tnRows'),
+            data_get($planogram, 'toPlanograma.tnFilas'), data_get($planogram, 'toPlanograma.Filas'),
+            data_get($planogram, 'layout.filas'), data_get($planogram, 'layout.rows'),
         ]);
+
+        $cells = $this->extractPlanogramCells($planogram);
+
+        if (($columns === null || $rows === null) && $cells !== []) {
+            $maxRow = 0;
+            $maxColumn = 0;
+
+            foreach ($cells as $cell) {
+                if (! is_array($cell)) {
+                    continue;
+                }
+
+                $row = $this->firstPositiveInteger([
+                    data_get($cell, 'tnFilaLogica'),
+                    data_get($cell, 'tnFila'),
+                    data_get($cell, 'Fila'),
+                    data_get($cell, 'row'),
+                ]) ?? 0;
+
+                $column = $this->firstPositiveInteger([
+                    data_get($cell, 'tnColumnaLogica'),
+                    data_get($cell, 'tnColumna'),
+                    data_get($cell, 'Columna'),
+                    data_get($cell, 'column'),
+                ]) ?? 0;
+
+                if ($row > $maxRow) {
+                    $maxRow = $row;
+                }
+
+                if ($column > $maxColumn) {
+                    $maxColumn = $column;
+                }
+            }
+
+            $rows ??= $maxRow > 0 ? $maxRow : null;
+            $columns ??= $maxColumn > 0 ? $maxColumn : null;
+        }
 
         if (($columns === null || $rows === null) && preg_match('/(\d{1,2})\s*[xX]\s*(\d{1,2})/', $name.' '.$identifier, $matches) === 1) {
             $columns ??= (int) $matches[1];
@@ -1319,7 +1597,6 @@ class SectionDataService
 
         return [max($columns ?? 0, 0), max($rows ?? 0, 0)];
     }
-
     private function extractPlanogramCellProductItems(array $payload): Collection
     {
         $results = collect();
@@ -1584,6 +1861,17 @@ class SectionDataService
         return json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '';
     }
 
+
+    private function firstArrayValue(array $candidates): array
+    {
+        foreach ($candidates as $candidate) {
+            if (is_array($candidate) && $candidate !== []) {
+                return $candidate;
+            }
+        }
+
+        return [];
+    }
     private function firstFilledValue(array $candidates): string
     {
         foreach ($candidates as $candidate) {
@@ -1658,4 +1946,14 @@ class SectionDataService
         return (bool) config('services.boxipago.endpoints.'.$endpoint, false);
     }
 }
+
+
+
+
+
+
+
+
+
+
 
